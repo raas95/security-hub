@@ -113,12 +113,8 @@ jobs:
               print(f"[SECRET] {file_path}:{line_no} | {detector} ({status_tag}) | Value: {masked}")
 
           if lines:
-              max_items = 8
-              out = lines[:max_items]
-              if len(lines) > max_items:
-                  out.append(f"... dan {len(lines) - max_items} temuan secret lainnya.")
               with open(".gate-reports/trufflehog-details.txt", "w", encoding="utf-8") as out_fh:
-                  out_fh.write("\n".join(out))
+                  out_fh.write("\n".join(lines))
           PY
 
           exit "${SCAN_EXIT}"
@@ -181,20 +177,23 @@ jobs:
             done
           fi
 
-          # Jalankan Semgrep dengan seluruh config yang terkumpul dan simpan output ke result.json
-          if ! semgrep scan "${CONFIG_ARGS[@]}" "${EXCLUDE_ARGS[@]}" --json -o result.json; then
-            echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] [ERROR] Eksekusi Semgrep gagal dijalankan." >&2
-            exit 1
-          fi
+          mkdir -p .gate-reports
 
-          # Gagalkan job jika terdapat temuan dengan severity sesuai SEMGREP_FAIL_SEVERITIES
-          python3 - <<'PY'
+          # Jalankan Semgrep tanpa langsung keluar agar log error/temuan tetap bisa dilaporkan ke Telegram
+          set +e
+          semgrep scan "${CONFIG_ARGS[@]}" "${EXCLUDE_ARGS[@]}" --json -o result.json 2> .gate-reports/semgrep.log
+          SEMGREP_EXIT=$?
+          set -e
+
+          # Gagalkan job jika terdapat temuan dengan severity sesuai SEMGREP_FAIL_SEVERITIES atau eksekusi error
+          SEMGREP_EXIT="${SEMGREP_EXIT}" python3 - <<'PY'
           import json
           import os
           import sys
           from datetime import datetime, timezone
 
           ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          semgrep_exit = int(os.environ.get("SEMGREP_EXIT", "0"))
           fail_severities = {
               s.strip().upper()
               for s in os.environ.get("SEMGREP_FAIL_SEVERITIES", "ERROR").split(",")
@@ -203,14 +202,30 @@ jobs:
           if not fail_severities:
               fail_severities = {"ERROR"}
 
+          os.makedirs(".gate-reports", exist_ok=True)
+          log_text = ""
+          if os.path.exists(".gate-reports/semgrep.log"):
+              with open(".gate-reports/semgrep.log", "r", encoding="utf-8", errors="replace") as lf:
+                  log_text = lf.read().strip()
+
+          if not os.path.exists("result.json"):
+              err_msg = log_text[-1000:] if log_text else f"Semgrep exit code {semgrep_exit} tanpa output result.json."
+              print(f"[{ts}] [ERROR] Eksekusi Semgrep gagal: {err_msg}", file=sys.stderr)
+              with open(".gate-reports/semgrep-details.txt", "w", encoding="utf-8") as out_fh:
+                  out_fh.write(f"- [EXECUTION ERROR] Semgrep gagal dijalankan (exit {semgrep_exit}):\n  {err_msg}")
+              sys.exit(1)
+
           try:
               with open("result.json", "r", encoding="utf-8") as fh:
                   data = json.load(fh)
           except Exception as exc:
               print(f"[{ts}] [ERROR] Gagal membaca result.json: {exc}", file=sys.stderr)
+              with open(".gate-reports/semgrep-details.txt", "w", encoding="utf-8") as out_fh:
+                  out_fh.write(f"- [EXECUTION ERROR] Gagal membaca result.json: {exc}")
               sys.exit(1)
 
           results = data.get("results", [])
+          semgrep_errors = data.get("errors", [])
           blocking = [
               r for r in results
               if r.get("extra", {}).get("severity", "").upper() in fail_severities
@@ -225,12 +240,8 @@ jobs:
               check_id = item.get("check_id", "unknown-rule")
               raw_msg = item.get("extra", {}).get("message", "")
               msg = " ".join(raw_msg.splitlines()).strip()
-              if len(msg) > 160:
-                  msg = msg[:157] + "..."
               raw_code = item.get("extra", {}).get("lines", "")
               code_snippet = " ".join(raw_code.splitlines()).strip()
-              if len(code_snippet) > 120:
-                  code_snippet = code_snippet[:117] + "..."
               print(f"  - [{sev}] {path}:{line} ({check_id}) {msg}")
               detail_lines.append(
                   f"- [{sev}] {path}:{line} ({check_id})\n"
@@ -238,18 +249,23 @@ jobs:
                   f"  Alasan: {msg or '-'}"
               )
 
+          if not detail_lines and (semgrep_exit != 0 or semgrep_errors):
+              err_summary = "; ".join(
+                  e.get("message", str(e)) for e in semgrep_errors[:5]
+              ) or log_text[-800:] or f"Exit code {semgrep_exit}"
+              detail_lines.append(f"- [SEMGREP ERROR] {err_summary}")
+
           if detail_lines:
-              os.makedirs(".gate-reports", exist_ok=True)
-              max_items = 6
-              out = detail_lines[:max_items]
-              if len(detail_lines) > max_items:
-                  out.append(f"... dan {len(detail_lines) - max_items} temuan kode lainnya.")
               with open(".gate-reports/semgrep-details.txt", "w", encoding="utf-8") as out_fh:
-                  out_fh.write("\n".join(out))
+                  out_fh.write("\n".join(detail_lines))
 
           if blocking:
               print(f"[{ts}] [GATE FAILED] Ditemukan {len(blocking)} temuan dengan severity {sorted(fail_severities)}.", file=sys.stderr)
               sys.exit(1)
+
+          if semgrep_exit != 0:
+              print(f"[{ts}] [ERROR] Semgrep keluar dengan kode {semgrep_exit}.", file=sys.stderr)
+              sys.exit(semgrep_exit)
           PY
 
       - name: Upload Semgrep Report
@@ -345,12 +361,8 @@ jobs:
                   print(f"[TRIVY-SECRET] [{sev}] {target}:{line_no} ({rule_id}) | Value: {masked}")
 
           if lines:
-              max_items = 6
-              out = lines[:max_items]
-              if len(lines) > max_items:
-                  out.append(f"... dan {len(lines) - max_items} temuan dependency/secret lainnya.")
               with open(".gate-reports/trivy-details.txt", "w", encoding="utf-8") as out_fh:
-                  out_fh.write("\n".join(out))
+                  out_fh.write("\n".join(lines))
               print(f"[{ts}] [GATE FAILED] Ditemukan {total_findings} temuan HIGH/CRITICAL oleh Trivy.", file=sys.stderr)
               sys.exit(1)
 
@@ -488,7 +500,7 @@ jobs:
               print(f"[{ts}] [run_id={run_id}] Secret TELEGRAM_TOKEN/TELEGRAM_CHAT_ID kosong; pengiriman Telegram dilewati.")
               sys.exit(0)
 
-          tg_parts = [
+          tg_lines = [
               header_tg,
               f"<b>Repo:</b> <code>{html.escape(repo)}</code>",
               "",
@@ -496,50 +508,76 @@ jobs:
               f"• <b>Code Scan (Semgrep):</b> {html.escape(fmt_status(res_semgrep))}",
               f"• <b>Dependency Scan (Trivy):</b> {html.escape(fmt_status(res_trivy))}",
           ]
-          if d_truffle:
-              tg_parts.extend(["", "🔑 <b>Detail Secret Leak:</b>", f"<pre>{html.escape(d_truffle)}</pre>"])
-          if d_semgrep:
-              tg_parts.extend(["", "🐛 <b>Detail Code Scan:</b>", f"<pre>{html.escape(d_semgrep)}</pre>"])
-          if d_trivy:
-              tg_parts.extend(["", "📦 <b>Detail Dependency / Secret:</b>", f"<pre>{html.escape(d_trivy)}</pre>"])
+
+          def append_section(title: str, content: str) -> None:
+              if not content:
+                  return
+              tg_lines.append("")
+              tg_lines.append(title)
+              tg_lines.append(f"<pre>{html.escape(content)}</pre>")
+
+          append_section("🔑 <b>Detail Secret Leak:</b>", d_truffle)
+          append_section("🐛 <b>Detail Code Scan:</b>", d_semgrep)
+          append_section("📦 <b>Detail Dependency / Secret:</b>", d_trivy)
 
           footer = f'\n\n🔗 <a href="{html.escape(run_url, quote=True)}">Lihat Detail Workflow Run</a>'
-          body_text = "\n".join(tg_parts)
+          tg_lines.append(footer.lstrip("\n"))
 
-          # Batas maksimal pesan Telegram adalah 4096 karakter
-          max_body = 3900 - len(footer)
-          if len(body_text) > max_body:
-              body_text = body_text[:max_body].rsplit("\n", 1)[0]
-              # Tutup tag <pre> jika terpotong di tengah blok
-              if body_text.count("<pre>") > body_text.count("</pre>"):
-                  body_text += "</pre>"
-              body_text += "\n<i>... (detail terpotong, cek Workflow Run untuk daftar lengkap)</i>"
+          # Pecah pesan menjadi beberapa bagian jika melebihi batas 4096 karakter Telegram
+          chunks = []
+          current = []
+          current_len = 0
+          in_pre = False
+          max_chunk = 3800
 
-          tg_message = body_text + footer
+          for raw_line in "\n".join(tg_lines).split("\n"):
+              # Jika 1 baris sendiri sangat panjang, pecah per 3500 karakter
+              sub_lines = [raw_line[i:i+3500] for i in range(0, len(raw_line), 3500)] if len(raw_line) > 3500 else [raw_line]
+              for line in sub_lines:
+                  add_len = len(line) + 1
+                  if current and current_len + add_len > max_chunk:
+                      if in_pre:
+                          current.append("</pre>")
+                      chunks.append("\n".join(current))
+                      current = ["<pre>"] if in_pre else []
+                      current_len = len("<pre>\n") if in_pre else 0
 
-          tg_req = urllib.request.Request(
-              f"https://api.telegram.org/bot{tg_token}/sendMessage",
-              data=json.dumps({
-                  "chat_id": tg_chat_id,
-                  "text": tg_message,
-                  "parse_mode": "HTML",
-                  "disable_web_page_preview": True,
-              }).encode("utf-8"),
-              headers={"Content-Type": "application/json"},
-              method="POST",
-          )
-          try:
-              with urllib.request.urlopen(tg_req, timeout=15) as resp:
-                  if resp.status != 200:
-                      print(f"[{ts}] [run_id={run_id}] [ERROR] Telegram API HTTP {resp.status}", file=sys.stderr)
-                      sys.exit(1)
-          except urllib.error.HTTPError as exc:
-              err_body = exc.read().decode("utf-8", errors="replace")
-              print(f"[{ts}] [run_id={run_id}] [ERROR] Telegram API HTTP {exc.code}: {err_body}", file=sys.stderr)
-              sys.exit(1)
-          except Exception as exc:
-              print(f"[{ts}] [run_id={run_id}] [ERROR] Gagal menghubungi Telegram Bot API: {exc}", file=sys.stderr)
-              sys.exit(1)
+                  current.append(line)
+                  current_len += add_len
+                  opens = line.count("<pre>")
+                  closes = line.count("</pre>")
+                  if opens > closes:
+                      in_pre = True
+                  elif closes > opens:
+                      in_pre = False
 
-          print(f"[{ts}] [run_id={run_id}] Notifikasi Telegram berhasil dikirim.")
+          if current:
+              chunks.append("\n".join(current))
+
+          for idx, chunk in enumerate(chunks, start=1):
+              tg_req = urllib.request.Request(
+                  f"https://api.telegram.org/bot{tg_token}/sendMessage",
+                  data=json.dumps({
+                      "chat_id": tg_chat_id,
+                      "text": chunk,
+                      "parse_mode": "HTML",
+                      "disable_web_page_preview": True,
+                  }).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(tg_req, timeout=15) as resp:
+                      if resp.status != 200:
+                          print(f"[{ts}] [run_id={run_id}] [ERROR] Telegram API HTTP {resp.status} (part {idx}/{len(chunks)})", file=sys.stderr)
+                          sys.exit(1)
+              except urllib.error.HTTPError as exc:
+                  err_body = exc.read().decode("utf-8", errors="replace")
+                  print(f"[{ts}] [run_id={run_id}] [ERROR] Telegram API HTTP {exc.code} (part {idx}/{len(chunks)}): {err_body}", file=sys.stderr)
+                  sys.exit(1)
+              except Exception as exc:
+                  print(f"[{ts}] [run_id={run_id}] [ERROR] Gagal menghubungi Telegram Bot API (part {idx}/{len(chunks)}): {exc}", file=sys.stderr)
+                  sys.exit(1)
+
+          print(f"[{ts}] [run_id={run_id}] Notifikasi Telegram berhasil dikirim ({len(chunks)} pesan).")
           PY
