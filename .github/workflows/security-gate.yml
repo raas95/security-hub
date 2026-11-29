@@ -133,21 +133,38 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    container:
-      image: semgrep/semgrep:1.187.0
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Jalan langsung di runner (bukan container Alpine) agar bash & upload-artifact pasti tersedia
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Semgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .gate-reports
+          if ! python -m pip install --disable-pip-version-check -q "semgrep==1.187.0" 2> .gate-reports/semgrep-install.log; then
+            echo "- [EXECUTION ERROR] Gagal install Semgrep: $(tail -c 800 .gate-reports/semgrep-install.log)" > .gate-reports/semgrep-details.txt
+            cat .gate-reports/semgrep-install.log >&2
+            exit 1
+          fi
+
       - name: Run Semgrep SAST Scan
+        shell: bash
         env:
-          WORKSPACE_DIR: ${{ github.workspace }}
           SEMGREP_CONFIG: ${{ inputs.semgrep_config }}
           SEMGREP_FAIL_SEVERITIES: ${{ inputs.semgrep_fail_severities }}
           SEMGREP_EXCLUDE: ${{ inputs.semgrep_exclude }}
         run: |
           set -euo pipefail
-          git config --global --add safe.directory "${WORKSPACE_DIR}" || true
+          mkdir -p .gate-reports
+          # Pastikan selalu ada detail walau step gagal sebelum evaluasi hasil
+          trap 'rc=$?; if [ $rc -ne 0 ] && [ ! -s .gate-reports/semgrep-details.txt ]; then echo "- [EXECUTION ERROR] Step Semgrep gagal (exit $rc) sebelum hasil dievaluasi. Cek log run." > .gate-reports/semgrep-details.txt; fi' EXIT
 
           # Susun argumen --config dari input (aman via array, tanpa eval)
           CONFIG_ARGS=()
