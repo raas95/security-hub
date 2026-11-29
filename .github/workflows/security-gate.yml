@@ -2,6 +2,12 @@ name: Security Gate
 
 on:
   workflow_call:
+    inputs:
+      trufflehog_results:
+        description: "Jenis hasil TruffleHog yang menggagalkan gate (verified,unverified,unknown). Default hanya verified."
+        type: string
+        required: false
+        default: "verified"
     secrets:
       TELEGRAM_TOKEN:
         description: "Token Telegram Bot (opsional)"
@@ -35,7 +41,7 @@ jobs:
           # Set head eksplisit agar seluruh history di-scan. Kasus lain: biarkan deteksi otomatis action.
           head: ${{ (github.event_name == 'push' && github.event.before == '0000000000000000000000000000000000000000') && github.sha || '' }}
           # --fail sudah ditambahkan oleh action, jangan diulang
-          extra_args: --only-verified
+          extra_args: --results=${{ inputs.trufflehog_results }}
 
   semgrep:
     name: Code Scan (Semgrep)
