@@ -52,16 +52,34 @@ jobs:
         env:
           WORKSPACE_DIR: ${{ github.workspace }}
           TRUFFLEHOG_RESULTS: ${{ inputs.trufflehog_results }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
         run: |
           set -euo pipefail
           mkdir -p .gate-reports
+
+          # Batasi scan ke commit milik PR/push ini saja, agar secret di branch lain
+          # (mis. branch uji) tidak ikut menggagalkan PR yang tidak terkait.
+          RANGE_ARGS=()
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
+            RANGE_ARGS=(--since-commit "${PR_BASE_SHA}" --branch "${PR_HEAD_SHA}")
+          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] \
+               && [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+            RANGE_ARGS=(--since-commit "${PUSH_BEFORE}" --branch "${PUSH_AFTER}")
+          fi
+          echo "TruffleHog results=${TRUFFLEHOG_RESULTS} range=${RANGE_ARGS[*]:-full-history}"
 
           set +e
           docker run --rm \
             -v "${WORKSPACE_DIR}:/workdir" \
             ghcr.io/trufflesecurity/trufflehog:3.88.0 \
             git file:///workdir \
+            "${RANGE_ARGS[@]}" \
             --results="${TRUFFLEHOG_RESULTS}" \
+            --no-update \
             --json \
             --fail > .gate-reports/trufflehog.jsonl
           SCAN_EXIT=$?
