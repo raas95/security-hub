@@ -49,14 +49,88 @@ jobs:
           fetch-depth: 0
 
       - name: Run TruffleHog Secret Scan
-        # Pin ke tag rilis v3.88.0 (trufflesecurity/trufflehog tidak menyediakan tag floating @v3)
-        uses: trufflesecurity/trufflehog@v3.88.0
+        env:
+          WORKSPACE_DIR: ${{ github.workspace }}
+          TRUFFLEHOG_RESULTS: ${{ inputs.trufflehog_results }}
+        run: |
+          set -euo pipefail
+          mkdir -p .gate-reports
+
+          set +e
+          docker run --rm \
+            -v "${WORKSPACE_DIR}:/workdir" \
+            ghcr.io/trufflesecurity/trufflehog:3.88.0 \
+            git file:///workdir \
+            --results="${TRUFFLEHOG_RESULTS}" \
+            --json \
+            --fail > .gate-reports/trufflehog.jsonl
+          SCAN_EXIT=$?
+          set -e
+
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          path = ".gate-reports/trufflehog.jsonl"
+          findings = []
+          if os.path.exists(path):
+              with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                  for line in fh:
+                      line = line.strip()
+                      if not line:
+                          continue
+                      try:
+                          findings.append(json.loads(line))
+                      except json.JSONDecodeError:
+                          continue
+
+          def mask_secret(raw: str) -> str:
+              if not raw:
+                  return "<empty>"
+              s = raw.strip()
+              if len(s) <= 8:
+                  return s[:2] + "****"
+              return s[:4] + "****" + s[-4:]
+
+          lines = []
+          seen = set()
+          for item in findings:
+              detector = item.get("DetectorName", "Unknown")
+              verified = item.get("Verified", False)
+              raw = item.get("Raw", "")
+              git_meta = item.get("SourceMetadata", {}).get("Data", {}).get("Git", {})
+              file_path = git_meta.get("file", "unknown")
+              line_no = git_meta.get("line", "?")
+              key = (detector, file_path, line_no, raw)
+              if key in seen:
+                  continue
+              seen.add(key)
+
+              status_tag = "Verified" if verified else "Unverified"
+              masked = mask_secret(raw)
+              lines.append(f"- {file_path}:{line_no} | {detector} ({status_tag}) | Value: {masked}")
+              print(f"[SECRET] {file_path}:{line_no} | {detector} ({status_tag}) | Value: {masked}")
+
+          if lines:
+              max_items = 8
+              out = lines[:max_items]
+              if len(lines) > max_items:
+                  out.append(f"... dan {len(lines) - max_items} temuan secret lainnya.")
+              with open(".gate-reports/trufflehog-details.txt", "w", encoding="utf-8") as out_fh:
+                  out_fh.write("\n".join(out))
+          PY
+
+          exit "${SCAN_EXIT}"
+
+      - name: Upload TruffleHog Report
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          # Push pertama (before = 000..0): action akan rev-parse HEAD~N yang tidak ada.
-          # Set head eksplisit agar seluruh history di-scan. Kasus lain: biarkan deteksi otomatis action.
-          head: ${{ (github.event_name == 'push' && github.event.before == '0000000000000000000000000000000000000000') && github.sha || '' }}
-          # --fail sudah ditambahkan oleh action, jangan diulang
-          extra_args: --results=${{ inputs.trufflehog_results }}
+          name: trufflehog-report
+          path: .gate-reports/trufflehog-details.txt
+          if-no-files-found: ignore
+          retention-days: 1
 
   semgrep:
     name: Code Scan (Semgrep)
@@ -143,19 +217,49 @@ jobs:
           ]
 
           print(f"[{ts}] Total temuan Semgrep: {len(results)} (Blocking {sorted(fail_severities)}: {len(blocking)})")
+          detail_lines = []
           for item in blocking:
               path = item.get("path", "unknown")
               line = item.get("start", {}).get("line", "?")
               sev = item.get("extra", {}).get("severity", "UNKNOWN")
               check_id = item.get("check_id", "unknown-rule")
               raw_msg = item.get("extra", {}).get("message", "")
-              msg = raw_msg.splitlines()[0] if raw_msg else ""
+              msg = " ".join(raw_msg.splitlines()).strip()
+              if len(msg) > 160:
+                  msg = msg[:157] + "..."
+              raw_code = item.get("extra", {}).get("lines", "")
+              code_snippet = " ".join(raw_code.splitlines()).strip()
+              if len(code_snippet) > 120:
+                  code_snippet = code_snippet[:117] + "..."
               print(f"  - [{sev}] {path}:{line} ({check_id}) {msg}")
+              detail_lines.append(
+                  f"- [{sev}] {path}:{line} ({check_id})\n"
+                  f"  Code: {code_snippet or '-'}\n"
+                  f"  Alasan: {msg or '-'}"
+              )
+
+          if detail_lines:
+              os.makedirs(".gate-reports", exist_ok=True)
+              max_items = 6
+              out = detail_lines[:max_items]
+              if len(detail_lines) > max_items:
+                  out.append(f"... dan {len(detail_lines) - max_items} temuan kode lainnya.")
+              with open(".gate-reports/semgrep-details.txt", "w", encoding="utf-8") as out_fh:
+                  out_fh.write("\n".join(out))
 
           if blocking:
               print(f"[{ts}] [GATE FAILED] Ditemukan {len(blocking)} temuan dengan severity {sorted(fail_severities)}.", file=sys.stderr)
               sys.exit(1)
           PY
+
+      - name: Upload Semgrep Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-report
+          path: .gate-reports/semgrep-details.txt
+          if-no-files-found: ignore
+          retention-days: 1
 
   trivy:
     name: Dependency Scan (Trivy)
@@ -166,6 +270,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Prepare Report Directory
+        run: mkdir -p .gate-reports
+
       - name: Run Trivy Vulnerability and Secret Scan
         # Pin ke commit SHA (v0.36.0) — tag trivy-action pernah di-force-push saat insiden supply-chain
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
@@ -173,7 +280,91 @@ jobs:
           scan-type: fs
           scanners: vuln,secret
           severity: HIGH,CRITICAL
-          exit-code: "1"
+          format: json
+          output: .gate-reports/trivy-results.json
+          exit-code: "0"
+
+      - name: Evaluate Trivy Results
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          from datetime import datetime, timezone
+
+          ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          report_path = ".gate-reports/trivy-results.json"
+          if not os.path.exists(report_path):
+              print(f"[{ts}] [ERROR] File {report_path} tidak ditemukan.", file=sys.stderr)
+              sys.exit(1)
+
+          with open(report_path, "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          def mask_secret(raw: str) -> str:
+              s = (raw or "").strip()
+              if not s:
+                  return "<empty>"
+              if len(s) <= 8:
+                  return s[:2] + "****"
+              return s[:4] + "****" + s[-4:]
+
+          lines = []
+          total_findings = 0
+          for result in data.get("Results", []):
+              target = result.get("Target", "unknown")
+              for vuln in result.get("Vulnerabilities", []) or []:
+                  total_findings += 1
+                  sev = vuln.get("Severity", "UNKNOWN")
+                  cve = vuln.get("VulnerabilityID", "UNKNOWN")
+                  pkg = vuln.get("PkgName", "unknown")
+                  installed = vuln.get("InstalledVersion", "?")
+                  fixed = vuln.get("FixedVersion") or "Belum ada fix"
+                  title = vuln.get("Title") or vuln.get("Description") or "Kerentanan terdeteksi"
+                  title = " ".join(title.splitlines()).strip()
+                  if len(title) > 130:
+                      title = title[:127] + "..."
+                  lines.append(
+                      f"- [{sev}] {pkg}@{installed} ({cve}) di {target}\n"
+                      f"  Fix: {fixed} | Alasan: {title}"
+                  )
+                  print(f"[TRIVY-VULN] [{sev}] {pkg}@{installed} ({cve}) di {target} | Fix: {fixed}")
+
+              for sec in result.get("Secrets", []) or []:
+                  total_findings += 1
+                  sev = sec.get("Severity", "HIGH")
+                  rule_id = sec.get("RuleID", "secret")
+                  line_no = sec.get("StartLine", "?")
+                  masked = mask_secret(sec.get("Match", ""))
+                  title = sec.get("Title", "Secret terdeteksi")
+                  lines.append(
+                      f"- [{sev}] Secret {target}:{line_no} ({rule_id})\n"
+                      f"  Value: {masked} | Alasan: {title}"
+                  )
+                  print(f"[TRIVY-SECRET] [{sev}] {target}:{line_no} ({rule_id}) | Value: {masked}")
+
+          if lines:
+              max_items = 6
+              out = lines[:max_items]
+              if len(lines) > max_items:
+                  out.append(f"... dan {len(lines) - max_items} temuan dependency/secret lainnya.")
+              with open(".gate-reports/trivy-details.txt", "w", encoding="utf-8") as out_fh:
+                  out_fh.write("\n".join(out))
+              print(f"[{ts}] [GATE FAILED] Ditemukan {total_findings} temuan HIGH/CRITICAL oleh Trivy.", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"[{ts}] Tidak ada temuan HIGH/CRITICAL dari Trivy.")
+          PY
+
+      - name: Upload Trivy Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: .gate-reports/trivy-details.txt
+          if-no-files-found: ignore
+          retention-days: 1
 
   notify-telegram:
     name: Notify Telegram
@@ -184,6 +375,14 @@ jobs:
       contents: read
       pull-requests: write
     steps:
+      - name: Download Scan Reports
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: .gate-reports
+          pattern: "*-report"
+          merge-multiple: true
+
       - name: Publish Gate Summary & Optional Telegram Notification
         env:
           GH_TOKEN: ${{ github.token }}
@@ -199,92 +398,148 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          TS="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          python3 - <<'PY'
+          import html
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timezone
 
-          format_status() {
-            if [ "$1" = "success" ]; then
-              echo "✅ Passed"
-            else
-              echo "❌ Failed ($1)"
-            fi
-          }
+          ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          run_id = os.environ.get("RUN_ID", "")
+          repo = os.environ.get("REPO_NAME", "")
+          run_url = os.environ.get("RUN_URL", "")
+          event_name = os.environ.get("EVENT_NAME", "")
+          pr_number = os.environ.get("PR_NUMBER", "")
+          gh_token = os.environ.get("GH_TOKEN", "")
+          tg_token = os.environ.get("TELEGRAM_TOKEN", "")
+          tg_chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
 
-          S_TRUFFLEHOG="$(format_status "${TRUFFLEHOG_RESULT}")"
-          S_SEMGREP="$(format_status "${SEMGREP_RESULT}")"
-          S_TRIVY="$(format_status "${TRIVY_RESULT}")"
+          res_truffle = os.environ.get("TRUFFLEHOG_RESULT", "unknown")
+          res_semgrep = os.environ.get("SEMGREP_RESULT", "unknown")
+          res_trivy = os.environ.get("TRIVY_RESULT", "unknown")
 
-          if [ "${TRUFFLEHOG_RESULT}" = "success" ] && [ "${SEMGREP_RESULT}" = "success" ] && [ "${TRIVY_RESULT}" = "success" ]; then
-            HEADER_GH="✅ **Security Gate Passed**"
-            HEADER_TG="✅ *Security Gate Passed*"
-          else
-            HEADER_GH="🚨 **Security Gate Alert — Merge Diblokir**"
-            HEADER_TG="🚨 *Security Gate Alert*"
-          fi
+          def fmt_status(s: str) -> str:
+              return "✅ Passed" if s == "success" else f"❌ Failed ({s})"
 
-          # 1. Tulis ke GitHub Actions Job Summary
-          SUMMARY_MD="${HEADER_GH}
+          def read_report(filename: str) -> str:
+              p = os.path.join(".gate-reports", filename)
+              if not os.path.exists(p):
+                  return ""
+              with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                  return fh.read().strip()
 
-          | Check | Status |
-          | :--- | :--- |
-          | Secret Scan (TruffleHog) | ${S_TRUFFLEHOG} |
-          | Code Scan (Semgrep) | ${S_SEMGREP} |
-          | Dependency Scan (Trivy) | ${S_TRIVY} |
+          d_truffle = read_report("trufflehog-details.txt")
+          d_semgrep = read_report("semgrep-details.txt")
+          d_trivy = read_report("trivy-details.txt")
 
-          🔗 [Lihat Detail Workflow Run](${RUN_URL})"
+          all_ok = (res_truffle == "success" and res_semgrep == "success" and res_trivy == "success")
+          header_gh = "✅ **Security Gate Passed**" if all_ok else "🚨 **Security Gate Alert — Merge Diblokir**"
+          header_tg = "✅ <b>Security Gate Passed</b>" if all_ok else "🚨 <b>Security Gate Alert</b>"
 
-          printf '%s\n' "${SUMMARY_MD}" >> "${GITHUB_STEP_SUMMARY}"
+          # 1. Susun GitHub Actions Job Summary & PR Comment (Markdown)
+          md_parts = [
+              header_gh,
+              "",
+              "| Check | Status |",
+              "| :--- | :--- |",
+              f"| Secret Scan (TruffleHog) | {fmt_status(res_truffle)} |",
+              f"| Code Scan (Semgrep) | {fmt_status(res_semgrep)} |",
+              f"| Dependency Scan (Trivy) | {fmt_status(res_trivy)} |",
+          ]
+          if d_truffle:
+              md_parts.extend(["", "### 🔑 Detail Secret Leak (TruffleHog)", "```text", d_truffle, "```"])
+          if d_semgrep:
+              md_parts.extend(["", "### 🐛 Detail Code Scan (Semgrep)", "```text", d_semgrep, "```"])
+          if d_trivy:
+              md_parts.extend(["", "### 📦 Detail Dependency / Secret (Trivy)", "```text", d_trivy, "```"])
+          md_parts.extend(["", f"🔗 [Lihat Detail Workflow Run]({run_url})"])
+          summary_md = "\n".join(md_parts)
 
-          # 2. Kirim komentar notifikasi langsung di PR jika event adalah pull_request
-          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_NUMBER}" ]; then
-            PR_PAYLOAD="$(jq -n --arg body "${SUMMARY_MD}" '{body: $body}')"
-            PR_HTTP="$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
-              --url "https://api.github.com/repos/${REPO_NAME}/issues/${PR_NUMBER}/comments" \
-              -H "Accept: application/vnd.github+json" \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              -d "${PR_PAYLOAD}" || echo "000")"
-            if [ "${PR_HTTP}" = "201" ]; then
-              echo "[${TS}] [run_id=${RUN_ID}] Komentar ringkasan berhasil dikirim ke PR #${PR_NUMBER}."
-            else
-              echo "[${TS}] [run_id=${RUN_ID}] [WARN] Gagal mengirim komentar PR (HTTP ${PR_HTTP}), lanjut." >&2
-            fi
-          fi
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write(summary_md + "\n")
+
+          # 2. Kirim komentar ke PR jika event pull_request
+          if event_name == "pull_request" and pr_number and gh_token:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments",
+                  data=json.dumps({"body": summary_md}).encode("utf-8"),
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {gh_token}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "Content-Type": "application/json",
+                  },
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      if resp.status == 201:
+                          print(f"[{ts}] [run_id={run_id}] Komentar ringkasan berhasil dikirim ke PR #{pr_number}.")
+              except Exception as exc:
+                  print(f"[{ts}] [run_id={run_id}] [WARN] Gagal mengirim komentar PR: {exc}", file=sys.stderr)
 
           # 3. Kirim ke Telegram jika secret tersedia (opsional)
-          if [ -z "${TELEGRAM_TOKEN}" ] || [ -z "${TELEGRAM_CHAT_ID}" ]; then
-            echo "[${TS}] [run_id=${RUN_ID}] Secret TELEGRAM_TOKEN/TELEGRAM_CHAT_ID kosong; pengiriman Telegram dilewati."
-            exit 0
-          fi
+          if not tg_token or not tg_chat_id:
+              print(f"[{ts}] [run_id={run_id}] Secret TELEGRAM_TOKEN/TELEGRAM_CHAT_ID kosong; pengiriman Telegram dilewati.")
+              sys.exit(0)
 
-          MESSAGE="${HEADER_TG}
-          *Repo:* \`${REPO_NAME}\`
+          tg_parts = [
+              header_tg,
+              f"<b>Repo:</b> <code>{html.escape(repo)}</code>",
+              "",
+              f"• <b>Secret Scan (TruffleHog):</b> {html.escape(fmt_status(res_truffle))}",
+              f"• <b>Code Scan (Semgrep):</b> {html.escape(fmt_status(res_semgrep))}",
+              f"• <b>Dependency Scan (Trivy):</b> {html.escape(fmt_status(res_trivy))}",
+          ]
+          if d_truffle:
+              tg_parts.extend(["", "🔑 <b>Detail Secret Leak:</b>", f"<pre>{html.escape(d_truffle)}</pre>"])
+          if d_semgrep:
+              tg_parts.extend(["", "🐛 <b>Detail Code Scan:</b>", f"<pre>{html.escape(d_semgrep)}</pre>"])
+          if d_trivy:
+              tg_parts.extend(["", "📦 <b>Detail Dependency / Secret:</b>", f"<pre>{html.escape(d_trivy)}</pre>"])
 
-          • *Secret Scan (TruffleHog):* ${S_TRUFFLEHOG}
-          • *Code Scan (Semgrep):* ${S_SEMGREP}
-          • *Dependency Scan (Trivy):* ${S_TRIVY}
+          footer = f'\n\n🔗 <a href="{html.escape(run_url, quote=True)}">Lihat Detail Workflow Run</a>'
+          body_text = "\n".join(tg_parts)
 
-          🔗 [Lihat Detail Workflow Run](${RUN_URL})"
+          # Batas maksimal pesan Telegram adalah 4096 karakter
+          max_body = 3900 - len(footer)
+          if len(body_text) > max_body:
+              body_text = body_text[:max_body].rsplit("\n", 1)[0]
+              # Tutup tag <pre> jika terpotong di tengah blok
+              if body_text.count("<pre>") > body_text.count("</pre>"):
+                  body_text += "</pre>"
+              body_text += "\n<i>... (detail terpotong, cek Workflow Run untuk daftar lengkap)</i>"
 
-          PAYLOAD="$(jq -n \
-            --arg chat_id "${TELEGRAM_CHAT_ID}" \
-            --arg text "${MESSAGE}" \
-            '{chat_id: $chat_id, text: $text, parse_mode: "Markdown", disable_web_page_preview: true}')"
+          tg_message = body_text + footer
 
-          HTTP_RESPONSE="$(curl -sS -w "\n%{http_code}" -X POST \
-            --url "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
-            -H "Content-Type: application/json" \
-            -d "${PAYLOAD}")" || {
-              echo "[${TS}] [run_id=${RUN_ID}] [ERROR] Gagal menghubungi Telegram Bot API." >&2
-              exit 1
-            }
+          tg_req = urllib.request.Request(
+              f"https://api.telegram.org/bot{tg_token}/sendMessage",
+              data=json.dumps({
+                  "chat_id": tg_chat_id,
+                  "text": tg_message,
+                  "parse_mode": "HTML",
+                  "disable_web_page_preview": True,
+              }).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(tg_req, timeout=15) as resp:
+                  if resp.status != 200:
+                      print(f"[{ts}] [run_id={run_id}] [ERROR] Telegram API HTTP {resp.status}", file=sys.stderr)
+                      sys.exit(1)
+          except urllib.error.HTTPError as exc:
+              err_body = exc.read().decode("utf-8", errors="replace")
+              print(f"[{ts}] [run_id={run_id}] [ERROR] Telegram API HTTP {exc.code}: {err_body}", file=sys.stderr)
+              sys.exit(1)
+          except Exception as exc:
+              print(f"[{ts}] [run_id={run_id}] [ERROR] Gagal menghubungi Telegram Bot API: {exc}", file=sys.stderr)
+              sys.exit(1)
 
-          HTTP_CODE="$(printf '%s\n' "${HTTP_RESPONSE}" | tail -n1)"
-          RESPONSE_BODY="$(printf '%s\n' "${HTTP_RESPONSE}" | sed '$d')"
-
-          if [ "${HTTP_CODE}" != "200" ]; then
-            ERR_DESC="$(printf '%s' "${RESPONSE_BODY}" | jq -r '.description // "Unknown Telegram API error"' 2>/dev/null || echo "Invalid response")"
-            echo "[${TS}] [run_id=${RUN_ID}] [ERROR] Telegram API mengembalikan HTTP ${HTTP_CODE}: ${ERR_DESC}" >&2
-            exit 1
-          fi
-
-          echo "[${TS}] [run_id=${RUN_ID}] Notifikasi Telegram berhasil dikirim."
+          print(f"[{ts}] [run_id={run_id}] Notifikasi Telegram berhasil dikirim.")
+          PY
