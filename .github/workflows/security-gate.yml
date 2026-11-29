@@ -8,6 +8,21 @@ on:
         type: string
         required: false
         default: "verified"
+      semgrep_config:
+        description: "Daftar ruleset/path Semgrep dipisahkan spasi (contoh: 'p/default p/security-audit p/owasp-top-ten')"
+        type: string
+        required: false
+        default: "p/default p/security-audit p/owasp-top-ten"
+      semgrep_fail_severities:
+        description: "Severity Semgrep yang menggagalkan pipeline, dipisahkan koma (contoh: 'ERROR' atau 'ERROR,WARNING')"
+        type: string
+        required: false
+        default: "ERROR"
+      semgrep_exclude:
+        description: "Pola path tambahan yang di-exclude Semgrep, dipisahkan koma (contoh: 'tests/,*.mock.ts')"
+        type: string
+        required: false
+        default: ""
     secrets:
       TELEGRAM_TOKEN:
         description: "Token Telegram Bot (opsional)"
@@ -57,23 +72,63 @@ jobs:
       - name: Run Semgrep SAST Scan
         env:
           WORKSPACE_DIR: ${{ github.workspace }}
+          SEMGREP_CONFIG: ${{ inputs.semgrep_config }}
+          SEMGREP_FAIL_SEVERITIES: ${{ inputs.semgrep_fail_severities }}
+          SEMGREP_EXCLUDE: ${{ inputs.semgrep_exclude }}
         run: |
           set -euo pipefail
           git config --global --add safe.directory "${WORKSPACE_DIR}" || true
 
-          # Jalankan Semgrep dengan ruleset p/default dan simpan output ke result.json
-          if ! semgrep scan --config p/default --json -o result.json; then
+          # Susun argumen --config dari input (aman via array, tanpa eval)
+          CONFIG_ARGS=()
+          for cfg in ${SEMGREP_CONFIG}; do
+            CONFIG_ARGS+=("--config" "${cfg}")
+          done
+
+          # Otomatis muat custom rules lokal milik repo pemanggil jika tersedia
+          if [ -f ".semgrep.yml" ]; then
+            CONFIG_ARGS+=("--config" ".semgrep.yml")
+          elif [ -f ".semgrep.yaml" ]; then
+            CONFIG_ARGS+=("--config" ".semgrep.yaml")
+          fi
+          if [ -d ".semgrep" ]; then
+            CONFIG_ARGS+=("--config" ".semgrep")
+          fi
+
+          # Susun argumen --exclude opsional (dipisahkan koma)
+          EXCLUDE_ARGS=()
+          if [ -n "${SEMGREP_EXCLUDE}" ]; then
+            IFS=',' read -ra EXCLUDE_LIST <<< "${SEMGREP_EXCLUDE}"
+            for pattern in "${EXCLUDE_LIST[@]}"; do
+              trimmed="$(echo "${pattern}" | xargs)"
+              if [ -n "${trimmed}" ]; then
+                EXCLUDE_ARGS+=("--exclude" "${trimmed}")
+              fi
+            done
+          fi
+
+          # Jalankan Semgrep dengan seluruh config yang terkumpul dan simpan output ke result.json
+          if ! semgrep scan "${CONFIG_ARGS[@]}" "${EXCLUDE_ARGS[@]}" --json -o result.json; then
             echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] [ERROR] Eksekusi Semgrep gagal dijalankan." >&2
             exit 1
           fi
 
-          # Gagalkan job jika terdapat temuan dengan extra.severity == "ERROR"
+          # Gagalkan job jika terdapat temuan dengan severity sesuai SEMGREP_FAIL_SEVERITIES
           python3 - <<'PY'
           import json
+          import os
           import sys
           from datetime import datetime, timezone
 
           ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          fail_severities = {
+              s.strip().upper()
+              for s in os.environ.get("SEMGREP_FAIL_SEVERITIES", "ERROR").split(",")
+              if s.strip()
+          }
+          if not fail_severities:
+              fail_severities = {"ERROR"}
+
           try:
               with open("result.json", "r", encoding="utf-8") as fh:
                   data = json.load(fh)
@@ -82,22 +137,23 @@ jobs:
               sys.exit(1)
 
           results = data.get("results", [])
-          errors = [
+          blocking = [
               r for r in results
-              if r.get("extra", {}).get("severity") == "ERROR"
+              if r.get("extra", {}).get("severity", "").upper() in fail_severities
           ]
 
-          print(f"[{ts}] Total temuan Semgrep: {len(results)} (ERROR: {len(errors)})")
-          for item in errors:
+          print(f"[{ts}] Total temuan Semgrep: {len(results)} (Blocking {sorted(fail_severities)}: {len(blocking)})")
+          for item in blocking:
               path = item.get("path", "unknown")
               line = item.get("start", {}).get("line", "?")
+              sev = item.get("extra", {}).get("severity", "UNKNOWN")
               check_id = item.get("check_id", "unknown-rule")
               raw_msg = item.get("extra", {}).get("message", "")
               msg = raw_msg.splitlines()[0] if raw_msg else ""
-              print(f"  - [ERROR] {path}:{line} ({check_id}) {msg}")
+              print(f"  - [{sev}] {path}:{line} ({check_id}) {msg}")
 
-          if errors:
-              print(f"[{ts}] [GATE FAILED] Ditemukan {len(errors)} temuan ber-severity ERROR.", file=sys.stderr)
+          if blocking:
+              print(f"[{ts}] [GATE FAILED] Ditemukan {len(blocking)} temuan dengan severity {sorted(fail_severities)}.", file=sys.stderr)
               sys.exit(1)
           PY
 

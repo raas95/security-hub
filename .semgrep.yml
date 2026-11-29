@@ -1,0 +1,127 @@
+rules:
+  # ============================================================================
+  # JavaScript / TypeScript / Node.js Rules
+  # ============================================================================
+  - id: custom.js.no-eval-or-function
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Hindari eval() atau new Function() karena berisiko Code Injection / RCE."
+    metadata:
+      category: security
+      cwe: "CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code"
+      owasp: "A03:2021 - Injection"
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+
+  - id: custom.js.no-innerhtml-xss
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Jangan assign langsung ke innerHTML/outerHTML atau dangerouslySetInnerHTML (risiko XSS). Gunakan textContent atau sanitasi terlebih dahulu."
+    metadata:
+      category: security
+      cwe: "CWE-79: Cross-site Scripting (XSS)"
+      owasp: "A03:2021 - Injection"
+    pattern-either:
+      - pattern: $EL.innerHTML = $VAL
+      - pattern: $EL.outerHTML = $VAL
+      - pattern: |
+          dangerouslySetInnerHTML={{ __html: $VAL }}
+
+  - id: custom.js.sql-string-concat
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Potensi SQL Injection: gunakan parameterized query / prepared statement, jangan concat string atau template literal ke SQL."
+    metadata:
+      category: security
+      cwe: "CWE-89: SQL Injection"
+      owasp: "A03:2021 - Injection"
+    pattern-either:
+      - pattern: $DB.query(`...${$VAR}...`, ...)
+      - pattern: $DB.execute(`...${$VAR}...`, ...)
+      - pattern: $DB.query($STR + $VAR, ...)
+      - pattern: $DB.execute($STR + $VAR, ...)
+
+  - id: custom.js.tls-reject-unauthorized-false
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Jangan matikan verifikasi sertifikat TLS (rejectUnauthorized: false) karena rentan serangan MITM."
+    metadata:
+      category: security
+      cwe: "CWE-295: Improper Certificate Validation"
+    pattern: |
+      { rejectUnauthorized: false }
+
+  - id: custom.js.weak-crypto-hash
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: "Algoritma hash MD5/SHA1 sudah lemah. Gunakan SHA-256 atau algoritma hashing password (bcrypt/argon2) jika untuk kredensial."
+    metadata:
+      category: security
+      cwe: "CWE-328: Use of Weak Hash"
+    pattern-either:
+      - pattern: $CRYPTO.createHash("md5")
+      - pattern: $CRYPTO.createHash("sha1")
+
+  # ============================================================================
+  # Python Rules
+  # ============================================================================
+  - id: custom.python.no-eval-exec
+    languages: [python]
+    severity: ERROR
+    message: "Hindari penggunaan eval() dan exec() karena berisiko eksekusi kode sewenang-wenang."
+    metadata:
+      category: security
+      cwe: "CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code"
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+
+  - id: custom.python.sql-string-formatting
+    languages: [python]
+    severity: ERROR
+    message: "Potensi SQL Injection: gunakan parameterized query (placeholder %s / ?), hindari f-string atau format() di query SQL."
+    metadata:
+      category: security
+      cwe: "CWE-89: SQL Injection"
+    pattern-either:
+      - pattern: $CURSOR.execute(f"...", ...)
+      - pattern: $CURSOR.execute($SQL % $ARGS, ...)
+      - pattern: $CURSOR.execute($SQL.format(...), ...)
+      - pattern: $CURSOR.execute($SQL + $ARGS, ...)
+
+  - id: custom.python.subprocess-shell-true
+    languages: [python]
+    severity: ERROR
+    message: "Hindari shell=True pada subprocess karena rentan OS Command Injection."
+    metadata:
+      category: security
+      cwe: "CWE-78: OS Command Injection"
+    pattern-either:
+      - pattern: subprocess.run(..., shell=True, ...)
+      - pattern: subprocess.Popen(..., shell=True, ...)
+      - pattern: subprocess.call(..., shell=True, ...)
+
+  - id: custom.python.requests-verify-false
+    languages: [python]
+    severity: ERROR
+    message: "Jangan menonaktifkan verifikasi SSL/TLS (verify=False) pada requests."
+    metadata:
+      category: security
+      cwe: "CWE-295: Improper Certificate Validation"
+    pattern-either:
+      - pattern: requests.get(..., verify=False, ...)
+      - pattern: requests.post(..., verify=False, ...)
+      - pattern: requests.put(..., verify=False, ...)
+      - pattern: requests.delete(..., verify=False, ...)
+
+  - id: custom.python.insecure-pickle
+    languages: [python]
+    severity: ERROR
+    message: "Deserialisasi menggunakan pickle tidak aman untuk data tak tepercaya (risiko RCE). Gunakan JSON atau format aman lainnya."
+    metadata:
+      category: security
+      cwe: "CWE-502: Deserialization of Untrusted Data"
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)

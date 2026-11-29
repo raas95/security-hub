@@ -1,0 +1,27 @@
+# Direktori dependensi & build output
+node_modules/
+dist/
+build/
+out/
+.next/
+.nuxt/
+coverage/
+vendor/
+.venv/
+venv/
+__pycache__/
+
+# File minified & lockfile
+*.min.js
+*.min.css
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# Test & fixture (sesuaikan jika ingin tetap memindai folder test)
+**/*.test.ts
+**/*.test.js
+**/*.spec.ts
+**/*.spec.js
+tests/fixtures/
+__mocks__/
