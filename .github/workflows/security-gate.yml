@@ -249,21 +249,46 @@ jobs:
           ]
 
           print(f"[{ts}] Total temuan Semgrep: {len(results)} (Blocking {sorted(fail_severities)}: {len(blocking)})")
-          detail_lines = []
+          def read_source_line(path, line_no):
+              # extra.lines berisi "requires login" tanpa akun Semgrep; baca langsung dari file
+              try:
+                  with open(path, "r", encoding="utf-8", errors="replace") as src:
+                      for idx, text in enumerate(src, start=1):
+                          if idx == line_no:
+                              return text.strip()[:200]
+              except (OSError, TypeError) as exc:
+                  print(f"[{ts}] [WARN] Gagal membaca {path}:{line_no}: {exc}", file=sys.stderr)
+              return ""
+
+          def first_sentence(text):
+              text = " ".join(text.split())
+              cut = text.find(". ")
+              return text[: cut + 1] if cut != -1 else text
+
+          # Beberapa rule sering menandai baris yang sama -> gabungkan per file:baris
+          grouped = {}
           for item in blocking:
               path = item.get("path", "unknown")
               line = item.get("start", {}).get("line", "?")
               sev = item.get("extra", {}).get("severity", "UNKNOWN")
               check_id = item.get("check_id", "unknown-rule")
-              raw_msg = item.get("extra", {}).get("message", "")
-              msg = " ".join(raw_msg.splitlines()).strip()
-              raw_code = item.get("extra", {}).get("lines", "")
-              code_snippet = " ".join(raw_code.splitlines()).strip()
+              msg = " ".join(item.get("extra", {}).get("message", "").split())
               print(f"  - [{sev}] {path}:{line} ({check_id}) {msg}")
+              g = grouped.setdefault((path, line), {"sev": sev, "rules": [], "msgs": []})
+              g["rules"].append(check_id.rsplit(".", 1)[-1])
+              if msg:
+                  g["msgs"].append(msg)
+
+          detail_lines = []
+          for (path, line), g in sorted(grouped.items(), key=lambda kv: (kv[0][0], str(kv[0][1]))):
+              code_snippet = read_source_line(path, line) if isinstance(line, int) else ""
+              reason = first_sentence(min(g["msgs"], key=len)) if g["msgs"] else "-"
+              rules = ", ".join(dict.fromkeys(g["rules"]))
               detail_lines.append(
-                  f"- [{sev}] {path}:{line} ({check_id})\n"
+                  f"- [{g['sev']}] {path}:{line}\n"
                   f"  Code: {code_snippet or '-'}\n"
-                  f"  Alasan: {msg or '-'}"
+                  f"  Alasan: {reason}\n"
+                  f"  Rules: {rules}"
               )
 
           if not detail_lines and (semgrep_exit != 0 or semgrep_errors):
