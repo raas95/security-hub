@@ -326,7 +326,8 @@ jobs:
                   return s[:2] + "****"
               return s[:4] + "****" + s[-4:]
 
-          lines = []
+          vuln_lines = []
+          secret_lines = []
           total_findings = 0
           for result in data.get("Results", []):
               target = result.get("Target", "unknown")
@@ -341,7 +342,7 @@ jobs:
                   title = " ".join(title.splitlines()).strip()
                   if len(title) > 130:
                       title = title[:127] + "..."
-                  lines.append(
+                  vuln_lines.append(
                       f"- [{sev}] {pkg}@{installed} ({cve}) di {target}\n"
                       f"  Fix: {fixed} | Alasan: {title}"
                   )
@@ -354,15 +355,19 @@ jobs:
                   line_no = sec.get("StartLine", "?")
                   masked = mask_secret(sec.get("Match", ""))
                   title = sec.get("Title", "Secret terdeteksi")
-                  lines.append(
+                  secret_lines.append(
                       f"- [{sev}] Secret {target}:{line_no} ({rule_id})\n"
                       f"  Value: {masked} | Alasan: {title}"
                   )
                   print(f"[TRIVY-SECRET] [{sev}] {target}:{line_no} ({rule_id}) | Value: {masked}")
 
-          if lines:
+          if vuln_lines:
               with open(".gate-reports/trivy-details.txt", "w", encoding="utf-8") as out_fh:
-                  out_fh.write("\n".join(lines))
+                  out_fh.write("\n".join(vuln_lines))
+          if secret_lines:
+              with open(".gate-reports/trivy-secret-details.txt", "w", encoding="utf-8") as out_fh:
+                  out_fh.write("\n".join(secret_lines))
+          if vuln_lines or secret_lines:
               print(f"[{ts}] [GATE FAILED] Ditemukan {total_findings} temuan HIGH/CRITICAL oleh Trivy.", file=sys.stderr)
               sys.exit(1)
 
@@ -374,7 +379,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: trivy-report
-          path: .gate-reports/trivy-details.txt
+          path: |
+            .gate-reports/trivy-details.txt
+            .gate-reports/trivy-secret-details.txt
           if-no-files-found: ignore
           retention-days: 1
 
@@ -446,6 +453,20 @@ jobs:
           d_truffle = read_report("trufflehog-details.txt")
           d_semgrep = read_report("semgrep-details.txt")
           d_trivy = read_report("trivy-details.txt")
+          d_trivy_secret = read_report("trivy-secret-details.txt")
+
+          # Gabungkan temuan secret dari TruffleHog & Trivy ke satu section
+          d_secret = "\n".join(x for x in (d_truffle, d_trivy_secret) if x)
+
+          def with_fallback(content: str, result: str) -> str:
+              # Job gagal tapi report tidak terkirim (mis. error sebelum scan / upload artifact gagal)
+              if content or result == "success":
+                  return content
+              return f"- Detail tidak tersedia (status job: {result}). Cek log di workflow run."
+
+          d_secret = with_fallback(d_secret, res_truffle)
+          d_semgrep = with_fallback(d_semgrep, res_semgrep)
+          d_trivy = with_fallback(d_trivy, res_trivy if not d_trivy_secret else "success")
 
           all_ok = (res_truffle == "success" and res_semgrep == "success" and res_trivy == "success")
           header_gh = "✅ **Security Gate Passed**" if all_ok else "🚨 **Security Gate Alert — Merge Diblokir**"
@@ -461,12 +482,12 @@ jobs:
               f"| Code Scan (Semgrep) | {fmt_status(res_semgrep)} |",
               f"| Dependency Scan (Trivy) | {fmt_status(res_trivy)} |",
           ]
-          if d_truffle:
-              md_parts.extend(["", "### 🔑 Detail Secret Leak (TruffleHog)", "```text", d_truffle, "```"])
+          if d_secret:
+              md_parts.extend(["", "### 🔑 Detail Secret Leak (TruffleHog / Trivy)", "```text", d_secret, "```"])
           if d_semgrep:
               md_parts.extend(["", "### 🐛 Detail Code Scan (Semgrep)", "```text", d_semgrep, "```"])
           if d_trivy:
-              md_parts.extend(["", "### 📦 Detail Dependency / Secret (Trivy)", "```text", d_trivy, "```"])
+              md_parts.extend(["", "### 📦 Detail Dependency (Trivy)", "```text", d_trivy, "```"])
           md_parts.extend(["", f"🔗 [Lihat Detail Workflow Run]({run_url})"])
           summary_md = "\n".join(md_parts)
 
@@ -516,9 +537,9 @@ jobs:
               tg_lines.append(title)
               tg_lines.append(f"<pre>{html.escape(content)}</pre>")
 
-          append_section("🔑 <b>Detail Secret Leak:</b>", d_truffle)
-          append_section("🐛 <b>Detail Code Scan:</b>", d_semgrep)
-          append_section("📦 <b>Detail Dependency / Secret:</b>", d_trivy)
+          append_section("🔑 <b>Detail Secret Leak:</b>", d_secret)
+          append_section("🐛 <b>Detail Code Scan (Semgrep):</b>", d_semgrep)
+          append_section("📦 <b>Detail Dependency (Trivy):</b>", d_trivy)
 
           footer = f'\n\n🔗 <a href="{html.escape(run_url, quote=True)}">Lihat Detail Workflow Run</a>'
           tg_lines.append(footer.lstrip("\n"))
