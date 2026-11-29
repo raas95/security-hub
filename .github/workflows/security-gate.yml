@@ -4,13 +4,13 @@ on:
   workflow_call:
     secrets:
       TELEGRAM_TOKEN:
-        description: "Token Telegram Bot untuk mengirim notifikasi hasil scan"
+        description: "Token Telegram Bot (opsional)"
         required: false
       TELEGRAM_CHAT_ID:
-        description: "Chat ID tujuan notifikasi Telegram"
+        description: "Chat ID tujuan notifikasi Telegram (opsional)"
         required: false
 
-# Permission minimal sesuai prinsip least privilege
+# Default permission minimal untuk seluruh scanner
 permissions:
   contents: read
 
@@ -18,6 +18,8 @@ jobs:
   trufflehog:
     name: Secret Scan (TruffleHog)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -34,6 +36,8 @@ jobs:
   semgrep:
     name: Code Scan (Semgrep)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     container:
       image: semgrep/semgrep:1
     steps:
@@ -90,6 +94,8 @@ jobs:
   trivy:
     name: Dependency Scan (Trivy)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -107,25 +113,26 @@ jobs:
     runs-on: ubuntu-latest
     needs: [trufflehog, semgrep, trivy]
     if: always()
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
-      - name: Send Telegram Notification
+      - name: Publish Gate Summary & Optional Telegram Notification
         env:
+          GH_TOKEN: ${{ github.token }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TRUFFLEHOG_RESULT: ${{ needs.trufflehog.result }}
           SEMGREP_RESULT: ${{ needs.semgrep.result }}
           TRIVY_RESULT: ${{ needs.trivy.result }}
           REPO_NAME: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           TS="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-
-          if [ -z "${TELEGRAM_TOKEN}" ] || [ -z "${TELEGRAM_CHAT_ID}" ]; then
-            echo "[${TS}] [run_id=${RUN_ID}] [ERROR] Secret TELEGRAM_TOKEN atau TELEGRAM_CHAT_ID belum dikonfigurasi." >&2
-            exit 1
-          fi
 
           format_status() {
             if [ "$1" = "success" ]; then
@@ -140,12 +147,49 @@ jobs:
           S_TRIVY="$(format_status "${TRIVY_RESULT}")"
 
           if [ "${TRUFFLEHOG_RESULT}" = "success" ] && [ "${SEMGREP_RESULT}" = "success" ] && [ "${TRIVY_RESULT}" = "success" ]; then
-            HEADER="✅ *Security Gate Passed*"
+            HEADER_GH="✅ **Security Gate Passed**"
+            HEADER_TG="✅ *Security Gate Passed*"
           else
-            HEADER="🚨 *Security Gate Alert*"
+            HEADER_GH="🚨 **Security Gate Alert — Merge Diblokir**"
+            HEADER_TG="🚨 *Security Gate Alert*"
           fi
 
-          MESSAGE="${HEADER}
+          # 1. Tulis ke GitHub Actions Job Summary
+          SUMMARY_MD="${HEADER_GH}
+
+          | Check | Status |
+          | :--- | :--- |
+          | Secret Scan (TruffleHog) | ${S_TRUFFLEHOG} |
+          | Code Scan (Semgrep) | ${S_SEMGREP} |
+          | Dependency Scan (Trivy) | ${S_TRIVY} |
+
+          🔗 [Lihat Detail Workflow Run](${RUN_URL})"
+
+          printf '%s\n' "${SUMMARY_MD}" >> "${GITHUB_STEP_SUMMARY}"
+
+          # 2. Kirim komentar notifikasi langsung di PR jika event adalah pull_request
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_NUMBER}" ]; then
+            PR_PAYLOAD="$(jq -n --arg body "${SUMMARY_MD}" '{body: $body}')"
+            PR_HTTP="$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
+              --url "https://api.github.com/repos/${REPO_NAME}/issues/${PR_NUMBER}/comments" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -d "${PR_PAYLOAD}" || echo "000")"
+            if [ "${PR_HTTP}" = "201" ]; then
+              echo "[${TS}] [run_id=${RUN_ID}] Komentar ringkasan berhasil dikirim ke PR #${PR_NUMBER}."
+            else
+              echo "[${TS}] [run_id=${RUN_ID}] [WARN] Gagal mengirim komentar PR (HTTP ${PR_HTTP}), lanjut." >&2
+            fi
+          fi
+
+          # 3. Kirim ke Telegram jika secret tersedia (opsional)
+          if [ -z "${TELEGRAM_TOKEN}" ] || [ -z "${TELEGRAM_CHAT_ID}" ]; then
+            echo "[${TS}] [run_id=${RUN_ID}] Secret TELEGRAM_TOKEN/TELEGRAM_CHAT_ID kosong; pengiriman Telegram dilewati."
+            exit 0
+          fi
+
+          MESSAGE="${HEADER_TG}
           *Repo:* \`${REPO_NAME}\`
 
           • *Secret Scan (TruffleHog):* ${S_TRUFFLEHOG}
