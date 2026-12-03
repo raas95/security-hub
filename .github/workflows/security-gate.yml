@@ -1,7 +1,23 @@
+# =============================================================================
+# Security Gate (reusable workflow)
+#
+# Dipanggil dari repo lain lewat `uses: .../security-gate.yml@main` saat ada PR/push.
+# Menjalankan 4 pengecekan keamanan secara paralel, lalu menggabungkan hasilnya:
+#   1. trufflehog      -> cari secret (password/API key/token) di riwayat commit
+#   2. semgrep         -> cari pola kode berbahaya (SQL injection, XSS, eval, dll)
+#   3. joern           -> lacak alur data dari input user ke fungsi berbahaya (taint)
+#   4. trivy           -> cari library ber-CVE + saran versi upgrade yang aman
+#   5. notify-telegram -> gabung semua laporan jadi komentar PR + notifikasi Telegram
+#
+# Tiap job scanner menulis detail temuan ke .gate-reports/<tool>-details.txt,
+# meng-upload-nya sebagai artifact, lalu dibaca oleh job notify-telegram.
+# Job scanner yang gagal (exit 1) = check merah = PR diblokir.
+# =============================================================================
 name: Security Gate
 
 on:
   workflow_call:
+    # Input yang bisa diatur repo pemanggil lewat `with:` (semua opsional, ada default)
     inputs:
       trufflehog_results:
         description: "TruffleHog finding types that fail the gate (verified,unverified,unknown). Defaults to verified only."
@@ -53,6 +69,7 @@ on:
         type: string
         required: false
         default: "v4.0.697"
+    # Secret opsional dari repo pemanggil, hanya untuk notifikasi Telegram
     secrets:
       TELEGRAM_TOKEN:
         description: "Telegram Bot Token (optional)"
@@ -65,7 +82,47 @@ on:
 permissions:
   contents: read
 
+env:
+  # Shared remediation guidance for Semgrep & Joern findings (single source of truth).
+  # Matched first by CWE id (Semgrep metadata), then by keyword in rule id / title / message.
+  GATE_REMEDIATION: >-
+    [
+      {"cwe":["CWE-89"],"kw":["sql-injection","sql injection","sqli","sql-string-concat","formatted-sql"],
+       "fix":"Gunakan parameterized query / prepared statement, mis. db.query('SELECT ... WHERE id = ?', [id]). Jangan menyusun SQL dari input user."},
+      {"cwe":["CWE-78"],"kw":["command-injection","command injection","child_process","os.system","subprocess"],
+       "fix":"Jangan jalankan shell dengan input user. Pakai execFile/spawn dengan array argumen (tanpa shell: true) dan validasi input dengan whitelist."},
+      {"cwe":["CWE-94","CWE-95"],"kw":["code-injection","code injection","no-eval","eval(","new function"],
+       "fix":"Jangan jalankan input user sebagai kode (eval / new Function / vm). Gunakan JSON.parse untuk data, atau peta fungsi yang sudah ditentukan."},
+      {"cwe":["CWE-22","CWE-23","CWE-73"],"kw":["path-traversal","path traversal","directory traversal"],
+       "fix":"Normalisasi path dengan path.resolve, pastikan hasilnya tetap di dalam folder yang diizinkan, tolak '..', dan pakai whitelist nama file."},
+      {"cwe":["CWE-918"],"kw":["ssrf","server-side request"],
+       "fix":"Validasi URL tujuan dengan whitelist host dan skema (https). Blokir alamat internal (localhost, 127.0.0.1, 169.254.169.254, 10.x, 192.168.x)."},
+      {"cwe":["CWE-79","CWE-80"],"kw":["xss","innerhtml","dangerouslysetinnerhtml","cross-site scripting"],
+       "fix":"Escape output sebelum ditampilkan. Pakai textContent/innerText, atau sanitasi dengan DOMPurify kalau memang butuh HTML."},
+      {"cwe":["CWE-502"],"kw":["deserializ","pickle","yaml.load","unserialize"],
+       "fix":"Jangan deserialisasi data user dengan format yang bisa menjalankan kode. Pakai JSON atau yaml.safe_load."},
+      {"cwe":["CWE-611"],"kw":["xxe","xml external"],
+       "fix":"Matikan external entity / DTD di parser XML (mis. pakai defusedxml di Python)."},
+      {"cwe":["CWE-943"],"kw":["nosql"],
+       "fix":"Pastikan input bertipe string (bukan objek) sebelum dipakai di query MongoDB, dan tolak operator $ dari user."},
+      {"cwe":["CWE-1321"],"kw":["prototype-pollution","prototype pollution","__proto__"],
+       "fix":"Tolak key __proto__ / constructor / prototype saat merge objek. Pakai Object.create(null) atau Map."},
+      {"cwe":["CWE-601"],"kw":["open-redirect","open redirect"],
+       "fix":"Redirect hanya ke path relatif atau host dari whitelist. Jangan redirect ke URL mentah dari user."},
+      {"cwe":["CWE-352"],"kw":["csrf"],
+       "fix":"Aktifkan proteksi CSRF token untuk request yang mengubah data."},
+      {"cwe":["CWE-1333"],"kw":["redos","regular expression denial"],
+       "fix":"Jangan bangun regex dari input user. Batasi panjang input dan hindari nested quantifier."},
+      {"cwe":["CWE-295"],"kw":["rejectunauthorized","verify=false","certificate validation"],
+       "fix":"Jangan matikan verifikasi sertifikat TLS (rejectUnauthorized: false / verify=False)."},
+      {"cwe":["CWE-327","CWE-328","CWE-916"],"kw":["md5","sha1","weak-crypto","weak hash","insecure-hash"],
+       "fix":"Ganti algoritma lemah (MD5/SHA1/DES) dengan SHA-256 ke atas. Untuk password pakai bcrypt/argon2."},
+      {"cwe":["CWE-798","CWE-259"],"kw":["hardcoded","hard-coded","credential"],
+       "fix":"Pindahkan nilai rahasia ke environment variable / secret manager, lalu rotate nilai yang sudah ter-commit."}
+    ]
+
 jobs:
+  # Job 1 - Secret scan. Secret dari commit PR = error (blokir), dari history lama = warning.
   trufflehog:
     name: Secret Scan (TruffleHog)
     runs-on: ubuntu-24.04
@@ -78,6 +135,7 @@ jobs:
           # Fetch full commit history so TruffleHog can accurately scan commit diffs
           fetch-depth: 0
 
+      # Tentukan range commit PR, scan seluruh history branch, lalu pisahkan temuan baru vs lama
       - name: Run TruffleHog Secret Scan
         env:
           WORKSPACE_DIR: ${{ github.workspace }}
@@ -143,6 +201,7 @@ jobs:
           const fs = require("fs");
 
           const reportPath = ".gate-reports/trufflehog.jsonl";
+          // Baca hasil TruffleHog (format JSONL: 1 baris = 1 temuan)
           const findings = [];
           if (fs.existsSync(reportPath)) {
             const rawLines = fs.readFileSync(reportPath, "utf8").split(/\r?\n/);
@@ -157,6 +216,7 @@ jobs:
             }
           }
 
+          // Samarkan nilai secret (abcd****wxyz) supaya tidak bocor di laporan
           function maskSecret(raw) {
             if (!raw) return "<empty>";
             const s = String(raw).trim();
@@ -164,11 +224,13 @@ jobs:
             return `${s.slice(0, 4)}****${s.slice(-4)}`;
           }
 
+          // Daftar commit milik PR ini; 'ALL' berarti semua temuan dianggap baru
           const commitList = fs.readFileSync(".gate-reports/trufflehog-new-commits.txt", "utf8")
             .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
           const allNew = commitList.includes("ALL");
           const newCommits = new Set(commitList);
 
+          // Pisahkan temuan: commit PR = error (blokir), commit lama = warning
           const newLines = [];
           const historyLines = [];
           const seen = new Set();
@@ -208,6 +270,7 @@ jobs:
           process.exit(newLines.length > 0 ? 1 : 0);
           JS
 
+      # Simpan detail temuan sebagai artifact supaya bisa dibaca job notify-telegram
       - name: Upload TruffleHog Report
         if: always()
         uses: actions/upload-artifact@v4
@@ -219,6 +282,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+  # Job 2 - SAST berbasis pola. Hanya severity di semgrep_fail_severities yang memblokir.
   semgrep:
     name: Code Scan (Semgrep)
     runs-on: ubuntu-24.04
@@ -234,6 +298,7 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Install Semgrep versi yang di-pin; kalau gagal, error dicatat ke laporan
       - name: Install Semgrep
         shell: bash
         run: |
@@ -245,6 +310,7 @@ jobs:
             exit 1
           fi
 
+      # Susun rule (input + .semgrep.yml / rule bawaan hub), jalankan scan, lalu evaluasi hasil
       - name: Run Semgrep SAST Scan
         shell: bash
         env:
@@ -413,6 +479,7 @@ jobs:
             process.exit(1);
           }
 
+          // Hanya temuan dengan severity di SEMGREP_FAIL_SEVERITIES yang memblokir
           const results = data.results || [];
           const semgrepErrors = data.errors || [];
           const blocking = results.filter((r) =>
@@ -421,6 +488,7 @@ jobs:
 
           console.log(`[${ts}] Total Semgrep findings: ${results.length} (Blocking ${JSON.stringify([...failSeverities].sort())}: ${blocking.length})`);
 
+          // Ambil isi baris kode yang ditemukan, untuk ditampilkan di laporan
           function readSourceLine(filePath, lineNo) {
             try {
               const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
@@ -433,12 +501,35 @@ jobs:
             return "";
           }
 
+          // Ambil kalimat pertama pesan rule supaya laporan ringkas
           function firstSentence(text) {
             const norm = text.split(/\s+/).filter(Boolean).join(" ");
             const cut = norm.indexOf(". ");
             return cut !== -1 ? norm.slice(0, cut + 1) : norm;
           }
 
+          // Daftar solusi dari env GATE_REMEDIATION (dipakai bersama Semgrep & Joern)
+          let remediation = [];
+          try {
+            remediation = JSON.parse(process.env.GATE_REMEDIATION || "[]");
+          } catch (exc) {
+            console.error(`[${ts}] [WARN] Invalid GATE_REMEDIATION JSON: ${exc.message}`);
+          }
+          // Pick remediation by CWE first, then by keyword in rule id / message
+          function findRemediation(cwes, text) {
+            const hay = text.toLowerCase();
+            const byCwe = remediation.find((r) => (r.cwe || []).some((c) => cwes.has(c)));
+            if (byCwe) return byCwe.fix;
+            const byKw = remediation.find((r) => (r.kw || []).some((k) => hay.includes(k)));
+            return byKw ? byKw.fix : "";
+          }
+          // Normalisasi metadata yang bisa berupa string atau array
+          function asList(v) {
+            if (!v) return [];
+            return Array.isArray(v) ? v : [v];
+          }
+
+          // Gabungkan temuan di file:baris yang sama jadi satu entri laporan
           const grouped = new Map();
           for (const item of blocking) {
             const filePath = item.path || "unknown";
@@ -450,11 +541,18 @@ jobs:
 
             const key = `${filePath}\0${line}`;
             if (!grouped.has(key)) {
-              grouped.set(key, { path: filePath, line, sev, rules: [], msgs: [] });
+              grouped.set(key, { path: filePath, line, sev, rules: [], msgs: [], cwes: new Set(), refs: [], fixCode: "" });
             }
             const g = grouped.get(key);
             g.rules.push(checkId.split(".").pop());
             if (msg) g.msgs.push(msg);
+            const meta = item.extra?.metadata || {};
+            for (const c of asList(meta.cwe)) {
+              for (const m of String(c).match(/CWE-\d+/g) || []) g.cwes.add(m);
+            }
+            g.refs.push(...asList(meta.references), ...asList(meta["source-rule-url"]), ...asList(meta.source));
+            // Semgrep autofix suggestion (rule `fix:`), when the rule provides one
+            if (!g.fixCode && typeof item.extra?.fix === "string") g.fixCode = item.extra.fix.trim().slice(0, 200);
           }
 
           const sortedGroups = [...grouped.values()].sort((a, b) =>
@@ -469,12 +567,18 @@ jobs:
               : "";
             const reason = shortestMsg ? firstSentence(shortestMsg) : "-";
             const rules = [...new Set(g.rules)].join(", ");
-            detailLines.push(
-              `- [${g.sev}] ${g.path}:${g.line}\n` +
-              `  Code: ${codeSnippet || "-"}\n` +
-              `  Reason: ${reason}\n` +
-              `  Rules: ${rules}`
-            );
+            const fix = findRemediation(g.cwes, `${g.rules.join(" ")} ${g.msgs.join(" ")}`);
+            const ref = g.refs.find((r) => typeof r === "string" && /^https?:\/\//.test(r));
+            const entry = [
+              `- [${g.sev}] ${g.path}:${g.line}`,
+              `  Code: ${codeSnippet || "-"}`,
+              `  Reason: ${reason}`,
+              `  Rules: ${rules}${g.cwes.size ? ` (${[...g.cwes].join(", ")})` : ""}`,
+              `  Solusi: ${fix || "Ikuti rekomendasi di Reason / Ref untuk rule ini."}`,
+            ];
+            if (g.fixCode) entry.push(`  Saran kode: ${g.fixCode}`);
+            if (ref) entry.push(`  Ref: ${ref}`);
+            detailLines.push(entry.join("\n"));
           }
 
           if (detailLines.length === 0 && (semgrepExit !== 0 || semgrepErrors.length > 0)) {
@@ -500,6 +604,7 @@ jobs:
           }
           JS
 
+      # Simpan detail temuan sebagai artifact supaya bisa dibaca job notify-telegram
       - name: Upload Semgrep Report
         if: always()
         uses: actions/upload-artifact@v4
@@ -509,6 +614,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+  # Job 3 - SAST berbasis Code Property Graph + taint analysis. Skor >= joern_min_score memblokir.
   joern:
     name: Code Scan (Joern)
     runs-on: ubuntu-24.04
@@ -530,6 +636,7 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      # Tolak versi 'latest' / format tidak valid supaya versi Joern selalu terkunci
       - name: Validate Joern Version
         shell: bash
         env:
@@ -545,6 +652,7 @@ jobs:
             exit 1
           fi
 
+      # Pakai cache Joern supaya tidak download ulang setiap run
       - name: Cache Joern CLI & QueryDB
         id: joern-cache
         uses: actions/cache/restore@v4
@@ -552,6 +660,7 @@ jobs:
           path: ~/.joern-cache
           key: joern-${{ runner.os }}-${{ inputs.joern_version }}
 
+      # Download & install Joern hanya kalau belum ada di cache
       - name: Install Joern CLI & QueryDB
         if: steps.joern-cache.outputs.cache-hit != 'true'
         shell: bash
@@ -573,6 +682,7 @@ jobs:
             exit 1
           fi
 
+      # Simpan Joern ke cache untuk run berikutnya
       - name: Save Joern CLI & QueryDB Cache
         if: steps.joern-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -580,6 +690,7 @@ jobs:
           path: ~/.joern-cache
           key: joern-${{ runner.os }}-${{ inputs.joern_version }}
 
+      # Cari folder berisi binary joern & joern-scan lalu tambahkan ke PATH
       - name: Restore Joern PATH
         shell: bash
         run: |
@@ -604,6 +715,7 @@ jobs:
           echo "[INFO] Using Joern from ${JOERN_BIN_DIR}"
           echo "${JOERN_BIN_DIR}" >> "${GITHUB_PATH}"
 
+      # Langkah 1-4 di bawah: siapkan file, siapkan script taint, jalankan scan, evaluasi skor
       - name: Run Joern CPG & SAST Scan
         id: joern-scan
         shell: bash
@@ -632,6 +744,7 @@ jobs:
             "out", ".next", ".nuxt", "coverage", "vendor", ".venv", "venv",
             "__pycache__", "__mocks__",
           ]);
+          // Pola file/folder yang dilewati (+ .joernignore, .semgrepignore, input joern_exclude)
           const skipGlobs = [
             "*.min.js", "*.min.css", "package-lock.json", "yarn.lock",
             "pnpm-lock.yaml", "**/*.test.js", "**/*.test.ts", "**/*.spec.js",
@@ -653,6 +766,7 @@ jobs:
             }
           }
 
+          // Pemetaan ekstensi file ke bahasa yang didukung Joern
           const langExts = {
             javascript: new Set([".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"]),
             python: new Set([".py"]),
@@ -665,6 +779,7 @@ jobs:
             ruby: new Set([".rb"]),
           };
 
+          // Ubah pola glob (mis. tests/**) jadi regex
           function globToRegex(glob) {
             const escaped = glob
               .replace(/[.+^${}()|[\]\\]/g, "\\$&")
@@ -680,6 +795,7 @@ jobs:
             .filter(Boolean)
             .map((clean) => ({ clean, re: globToRegex(clean) }));
 
+          // Cek apakah path cocok dengan pola pengecualian
           function isExcluded(relPath) {
             const norm = relPath.split(path.sep).join("/");
             const base = path.posix.basename(norm);
@@ -691,6 +807,7 @@ jobs:
           }
 
           const stagedLangs = new Set();
+          // Telusuri repo dan salin file ke folder staging per bahasa
           function walk(dir, relRoot) {
             for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
               const relEntry = relRoot ? `${relRoot}/${entry.name}` : entry.name;
@@ -745,6 +862,7 @@ jobs:
               run.ossdataflow
             }
 
+            // Sumber data tidak tepercaya: properti request HTTP (Express / Flask / Django)
             val sources = cpg.call
               .code(".*\\b(req|request)\\.(query|body|params|headers|cookies|args|form|values|GET|POST)\\b.*")
               .l
@@ -758,6 +876,7 @@ jobs:
               sinks: List[io.shiftleft.codepropertygraph.generated.nodes.Expression]
             )
 
+            // Daftar aturan taint. Skor ditetapkan manual per jenis celah (lihat juga GATE_REMEDIATION)
             val rules = List(
               TaintRule(
                 id = "custom.joern.taint.sql-injection",
@@ -797,6 +916,7 @@ jobs:
               )
             )
 
+            // Untuk tiap aturan: cari alur dari sources ke sinks, cetak sebagai JOERN_TAINT|skor|rule|...
             rules.foreach { rule =>
               if (rule.sinks.nonEmpty) {
                 rule.sinks.reachableByFlows(sources).l.foreach { path =>
@@ -890,12 +1010,14 @@ jobs:
           const rawText = fs.existsSync(rawPath) ? fs.readFileSync(rawPath, "utf8") : "";
           const logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8").trim() : "";
 
+          // Ubah path staging (/tmp/joern-stage/<lang>/...) jadi path relatif repo
           function cleanRelPath(p) {
             let s = p.trim().replace(/^\/tmp\/joern-stage\/[^/]+\//, "");
             if (s.startsWith(`${workspace}/`)) s = s.slice(workspace.length + 1);
             return s.replace(/^\.\//, "") || "unknown";
           }
 
+          // Rapikan jejak alur data (Flow) untuk laporan
           function cleanFlow(flowStr) {
             const parts = flowStr.split("->").map((s) => s.trim()).filter(Boolean);
             const cleaned = parts.map((part) => {
@@ -908,6 +1030,7 @@ jobs:
             return [...new Set(cleaned)].join(" -> ");
           }
 
+          // Konversi skor 0-10 ke label severity
           function scoreToSev(score) {
             if (score >= 8.0) return "CRITICAL";
             if (score >= 7.0) return "HIGH";
@@ -915,6 +1038,7 @@ jobs:
             return "LOW";
           }
 
+          // Ambil isi baris kode yang ditemukan, untuk ditampilkan di laporan
           function readSourceLine(relPath, lineNo) {
             try {
               const lines = fs.readFileSync(path.join(workspace, relPath), "utf8").split(/\r?\n/);
@@ -930,6 +1054,7 @@ jobs:
           const reScanAbs = /^Result:\s*([0-9]+(?:\.[0-9]+)?)\s*:\s*(.*?)\s*:\s*(\/tmp\/joern-stage\/[^:]+?\/.*?):(\d+):(.*)$/;
           const reScanRel = /^Result:\s*([0-9]+(?:\.[0-9]+)?)\s*:\s*(.*?)\s*:\s*([^:]+):(\d+):(.*)$/;
 
+          // Parse output: baris JOERN_TAINT (script taint) dan output joern-scan (QueryDB)
           const findings = [];
           for (const rawLine of rawText.split(/\r?\n/)) {
             const line = rawLine.trim();
@@ -983,6 +1108,7 @@ jobs:
           const blocking = findings.filter((f) => f.score >= minScore);
           console.log(`[${ts}] Total Joern findings: ${findings.length} (Blocking score>=${minScore}: ${blocking.length})`);
 
+          // Gabungkan temuan di file:baris yang sama jadi satu entri laporan
           const grouped = new Map();
           for (const item of blocking) {
             const sev = scoreToSev(item.score);
@@ -998,10 +1124,25 @@ jobs:
             if (item.flow) g.flows.push(item.flow);
           }
 
+          // Daftar solusi dari env GATE_REMEDIATION (dipakai bersama Semgrep & Joern)
+          let remediation = [];
+          try {
+            remediation = JSON.parse(process.env.GATE_REMEDIATION || "[]");
+          } catch (exc) {
+            console.error(`[${ts}] [WARN] Invalid GATE_REMEDIATION JSON: ${exc.message}`);
+          }
+          // Joern findings carry no CWE: match remediation by keyword in rule id / title
+          function findRemediation(text) {
+            const hay = text.toLowerCase();
+            const hit = remediation.find((r) => (r.kw || []).some((k) => hay.includes(k)));
+            return hit ? hit.fix : "";
+          }
+
           const sortedGroups = [...grouped.values()].sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
           const detailLines = [];
           for (const g of sortedGroups) {
             const sev = scoreToSev(g.score);
+            const fix = findRemediation(`${g.rules.join(" ")} ${g.titles.join(" ")}`);
             const snippet = g.line > 0 ? readSourceLine(g.path, g.line) : "";
             const reason = [...new Set(g.titles)].join("; ") || "Potential vulnerability detected by Joern CPG";
             const rules = [...new Set(g.rules)].join(", ");
@@ -1012,6 +1153,7 @@ jobs:
               `  Rules: ${rules}`,
             ];
             if (g.flows.length > 0) entry.push(`  Flow: ${g.flows[0]}`);
+            entry.push(`  Solusi: ${fix || "Validasi / sanitasi input user sebelum mencapai baris ini (lihat Flow)."}`);
             detailLines.push(entry.join("\n"));
           }
 
@@ -1035,6 +1177,7 @@ jobs:
           }
           JS
 
+      # Simpan detail temuan sebagai artifact supaya bisa dibaca job notify-telegram
       - name: Upload Joern Report
         if: always()
         uses: actions/upload-artifact@v4
@@ -1044,6 +1187,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+  # Job 4 - Scan dependency (CVE HIGH/CRITICAL) + secret di file, lalu cari versi upgrade teraman.
   trivy:
     name: Dependency Scan (Trivy)
     runs-on: ubuntu-24.04
@@ -1120,6 +1264,7 @@ jobs:
           # can display direct dependencies concisely
           list-all-pkgs: "true"
 
+      # Kelompokkan CVE per paket, cari versi pengganti, uji ulang kandidat, tulis laporan
       - name: Evaluate Trivy Results
         run: |
           set -euo pipefail
@@ -1140,6 +1285,7 @@ jobs:
 
             const data = JSON.parse(fs.readFileSync(reportPath, "utf8"));
 
+            // Samarkan nilai secret (abcd****wxyz) supaya tidak bocor di laporan
             function maskSecret(raw) {
               const s = (raw || "").trim();
               if (!s) return "<empty>";
@@ -1151,11 +1297,13 @@ jobs:
             const STABLE_SEMVER_RE = /^v?(\d+\.\d+\.\d+)$/;
             const STABLE_PYPI_RE = /^(\d+(?:\.\d+){1,3})$/;
 
+            // Pecah versi jadi angka supaya bisa dibandingkan (1.2.10 > 1.2.9)
             function verKey(v) {
               const nums = (String(v || "").match(/\d+/g) || []).map(Number);
               return nums.length > 0 ? nums : [0];
             }
 
+            // Bandingkan dua versi; hasil > 0 berarti a lebih baru
             function cmpVer(a, b) {
               const ka = verKey(a);
               const kb = verKey(b);
@@ -1168,6 +1316,7 @@ jobs:
               return 0;
             }
 
+            // Tentukan ekosistem paket (npm/pypi/gomod/composer) dari tipe/target Trivy
             function detectEcosystem(resType, target) {
               const rt = (resType || "").toLowerCase();
               const tg = (target || "").toLowerCase();
@@ -1182,6 +1331,7 @@ jobs:
               return "";
             }
 
+            // Persingkat judul CVE supaya laporan tidak terlalu panjang
             function shortTitle(raw) {
               let t = (raw || "Vulnerability detected").split(/\r?\n/).join(" ").replace(/\s+/g, " ").trim();
               t = t.replace(/^(?:[\w@./-]+:\s*)+/, "") || t;
@@ -1193,6 +1343,7 @@ jobs:
             const transitiveLines = [];
             const secretLines = [];
             let totalFindings = 0;
+            // Kelompokkan CVE per paket (target + nama + versi + direct/transitive)
             const vulnGroups = new Map();
 
             for (const result of data.Results || []) {
@@ -1236,6 +1387,7 @@ jobs:
               }
             }
 
+            // Dari data Trivy: versi minimal per major yang memperbaiki SEMUA CVE paket ini
             function computeValidMajorFixes(items) {
               const fixableCves = [];
               let unfixed = 0;
@@ -1277,6 +1429,7 @@ jobs:
               return { validMinPerMajor, unfixed };
             }
 
+            // Ambil daftar versi stabil dari registry (npm / PyPI / Go proxy / Packagist)
             async function fetchRegistryVersions(eco, pkg) {
               const stable = [];
               let distLatest = "";
@@ -1366,6 +1519,7 @@ jobs:
               for (const [k, v] of res) registryMap.set(k, v);
             }
 
+            // Kumpulkan kandidat versi upgrade per paket (latest, latest per major, versi fix minimal)
             const groupCandidates = new Map();
             const verifyByEco = { npm: new Map(), pypi: new Map(), composer: new Map() };
             for (const [gKeyStr, { key, items }] of vulnGroups.entries()) {
@@ -1406,6 +1560,7 @@ jobs:
               }
             }
 
+            // Uji ulang kandidat: buat lockfile palsu berisi versi kandidat lalu scan pakai Trivy (npm/PyPI/Composer)
             const candVulnCounts = new Map();
             const whichRes = spawnSync("which", ["trivy"], { encoding: "utf8" });
             const trivyBin = whichRes.status === 0 && whichRes.stdout.trim()
@@ -1493,6 +1648,7 @@ jobs:
               }
             }
 
+            // Pilih versi teraman: 0 CVE -> 0 HIGH/CRITICAL -> fallback ke versi fix dari Trivy
             function formatSafestUpgrade(gKeyStr, key) {
               const [, eco, pkg, installed] = key;
               const { cands, distLatest, validMinPerMajor, unfixed } = groupCandidates.get(gKeyStr);
@@ -1613,6 +1769,7 @@ jobs:
               }
             }
 
+            // Laporan PR hanya berisi paket direct; paket transitive disimpan terpisah di artifact
             const details = [...directLines];
             if (transitiveLines.length > 0) {
               details.push(`(+${transitiveLines.length} transitive package(s) / ${transitiveCveCount} CVE(s) omitted — see trivy-report artifact)`);
@@ -1644,6 +1801,7 @@ jobs:
           })();
           JS
 
+      # Kalau Trivy gagal tanpa laporan, tulis pesan error supaya tetap muncul di komentar PR
       - name: Record Trivy Failure Fallback
         if: failure()
         run: |
@@ -1652,6 +1810,7 @@ jobs:
             echo "- [EXECUTION ERROR] Trivy scan step failed before evaluation. Check workflow run logs." > .gate-reports/trivy-details.txt
           fi
 
+      # Simpan detail temuan sebagai artifact supaya bisa dibaca job notify-telegram
       - name: Upload Trivy Report
         if: always()
         uses: actions/upload-artifact@v4
@@ -1664,6 +1823,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+  # Job 5 - Gabungkan laporan semua scanner -> Step Summary, komentar PR, Telegram. Selalu jalan.
   notify-telegram:
     name: Notify Telegram
     runs-on: ubuntu-24.04
@@ -1673,6 +1833,7 @@ jobs:
       contents: read
       pull-requests: write
     steps:
+      # Ambil semua artifact *-report dari job scanner ke folder .gate-reports/
       - name: Download Scan Reports
         uses: actions/download-artifact@v4
         continue-on-error: true
@@ -1681,6 +1842,7 @@ jobs:
           pattern: "*-report"
           merge-multiple: true
 
+      # Susun ringkasan -> Step Summary + komentar PR, lalu kirim Telegram (kalau secret di-set)
       - name: Publish Gate Summary & Optional Telegram Notification
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1723,6 +1885,7 @@ jobs:
 
             const fmtStatus = (s) => (s === "success" ? "✅ Passed" : `❌ Failed (${s})`);
 
+            // Escape karakter HTML untuk pesan Telegram (cegah injeksi HTML dari isi laporan)
             function escapeHtml(str, escapeQuotes = false) {
               let out = String(str)
                 .replace(/&/g, "&amp;")
@@ -1734,6 +1897,7 @@ jobs:
               return out;
             }
 
+            // Baca file laporan scanner dari .gate-reports (string kosong kalau tidak ada)
             function readReport(filename) {
               const p = path.join(".gate-reports", filename);
               if (!fs.existsSync(p)) return "";
@@ -1750,6 +1914,7 @@ jobs:
 
             let dSecret = [dTruffle, dTrivySecret].filter(Boolean).join("\n");
 
+            // Kalau job gagal tapi laporannya kosong, tampilkan pesan 'cek log'
             function withFallback(content, result) {
               if (content || result === "success") return content;
               return `- Details unavailable (job status: ${result}). Check workflow run logs.`;
@@ -1807,25 +1972,25 @@ jobs:
             }
 
             // Trivy: count CVEs per severity from "— N CVE(s) (2 CRITICAL, 1 HIGH)" headers
-            const trivyCounts = newCounts();
-            function addTrivyCves(content) {
+            function countTrivyCves(content) {
+              const counts = newCounts();
               const pkgs = entryLines(content);
               for (const l of pkgs) {
                 const m = /CVE\(s\) \(([^)]*)\)\s*$/.exec(l);
                 if (!m) continue;
                 for (const part of m[1].split(",")) {
                   const pm = /(\d+)\s+(\w+)/.exec(part.trim());
-                  if (pm && pm[2] in trivyCounts) trivyCounts[pm[2]] += Number(pm[1]);
+                  if (pm && pm[2] in counts) counts[pm[2]] += Number(pm[1]);
                 }
               }
-              return pkgs.length;
+              return { counts, pkgs: pkgs.length };
             }
-            const trivyDirectPkgs = addTrivyCves(rawTrivy);
-            const trivyTransitivePkgs = addTrivyCves(rawTrivyTransitive);
+            // Numbers are CVE counts (one package can have many CVEs), split by direct vs transitive
+            const trivyDirect = countTrivyCves(rawTrivy);
+            const trivyTransitive = countTrivyCves(rawTrivyTransitive);
             const trivyParts = [];
-            if (fmtCounts(trivyCounts)) {
-              trivyParts.push(`${fmtCounts(trivyCounts)} (${trivyDirectPkgs} paket direct, ${trivyTransitivePkgs} transitive)`);
-            }
+            if (trivyDirect.pkgs) trivyParts.push(`direct ${trivyDirect.pkgs} paket: ${fmtCounts(trivyDirect.counts)} CVE`);
+            if (trivyTransitive.pkgs) trivyParts.push(`transitive ${trivyTransitive.pkgs} paket: ${fmtCounts(trivyTransitive.counts)} CVE`);
 
             const toolSummary = {
               truffle: secretParts.join("; "),
@@ -1838,6 +2003,7 @@ jobs:
             const headerGh = allOk ? "✅ **Security Gate Passed**" : "🚨 **Security Gate Alert — Merge Blocked**";
             const headerTg = allOk ? "✅ <b>Security Gate Passed</b>" : "🚨 <b>Security Gate Alert</b>";
 
+            // Susun komentar PR (markdown): tabel status + detail per tool
             const mdParts = [
               headerGh,
               "",
@@ -1853,6 +2019,26 @@ jobs:
             if (dSemgrep) mdParts.push("", "### 🐛 Code Scan Details (Semgrep)", "```text", dSemgrep, "```");
             if (dJoern) mdParts.push("", "### 🧠 Code Scan Details (Joern)", "```text", dJoern, "```");
             if (dTrivy) mdParts.push("", "### 📦 Dependency Scan Details (Trivy)", "```text", dTrivy, "```");
+            // Panduan bypass, hanya ditampilkan saat gate gagal (dilipat supaya komentar tetap ringkas)
+            if (!allOk) {
+              mdParts.push(
+                "",
+                "<details>",
+                "<summary>🔓 Cara bypass (hanya untuk false positive / risiko yang sudah diterima)</summary>",
+                "",
+                "Wajib: tulis alasan bypass di deskripsi PR dan minta approval reviewer.",
+                "",
+                "| Tool | Cara bypass |",
+                "| :--- | :--- |",
+                "| TruffleHog | Tambahkan komentar `trufflehog:ignore` di baris yang berisi secret. Secret yang asli tetap harus di-rotate. |",
+                "| Trivy (CVE) | Tambahkan ID CVE ke file `.trivyignore` di root repo (satu per baris), beri alasan dengan komentar `# ...`. |",
+                "| Trivy (secret) | Tambahkan ID rule secret (mis. `generic-api-key`, lihat log job Trivy) ke `.trivyignore`. |",
+                "| Semgrep | Tambahkan komentar `// nosemgrep` (atau `# nosemgrep` di Python) di baris temuan, atau kecualikan path lewat `.semgrepignore` / input `semgrep_exclude`. |",
+                "| Joern | Kecualikan path lewat `.joernignore` / input `joern_exclude`, atau naikkan input `joern_min_score`. Belum ada ignore per baris. |",
+                "",
+                "</details>"
+              );
+            }
             mdParts.push("", `🔗 [View Workflow Run Details](${runUrl})`);
             const summaryMd = mdParts.join("\n");
 
@@ -1861,6 +2047,7 @@ jobs:
               fs.appendFileSync(stepSummary, summaryMd + "\n", "utf8");
             }
 
+            // Posting komentar ke PR; URL komentar dipakai sebagai link di Telegram
             let prCommentUrl = "";
             if (eventName === "pull_request" && prNumber && ghToken) {
               try {
@@ -1910,6 +2097,7 @@ jobs:
             }
 
             const repoUrl = `${serverUrl}/${repo}`;
+            // Susun pesan Telegram (HTML): repo, PR, status + jumlah temuan per tool, link detail
             const tgLines = [
               headerTg,
               `<b>Repo:</b> <a href="${escapeHtml(repoUrl, true)}">${escapeHtml(repo)}</a>`,
@@ -1933,6 +2121,7 @@ jobs:
             }
             tgLines.push(`🔗 <a href="${escapeHtml(runUrl, true)}">View Workflow Run</a>`);
 
+            // Kirim pesan ke Telegram Bot API
             const chunks = [tgLines.join("\n")];
 
             for (let i = 0; i < chunks.length; i++) {
