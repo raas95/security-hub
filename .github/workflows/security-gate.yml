@@ -48,6 +48,11 @@ on:
         type: boolean
         required: false
         default: true
+      joern_version:
+        description: "Pinned stable Joern release tag (e.g. 'v4.0.697'). Never use 'latest'."
+        type: string
+        required: false
+        default: "v4.0.697"
     secrets:
       TELEGRAM_TOKEN:
         description: "Telegram Bot Token (optional)"
@@ -63,7 +68,7 @@ permissions:
 jobs:
   trufflehog:
     name: Secret Scan (TruffleHog)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -172,7 +177,7 @@ jobs:
 
   semgrep:
     name: Code Scan (Semgrep)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -446,7 +451,7 @@ jobs:
 
   joern:
     name: Code Scan (Joern)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -461,17 +466,27 @@ jobs:
 
       - name: Install Joern CLI & QueryDB
         shell: bash
+        env:
+          JOERN_VERSION: ${{ inputs.joern_version }}
         run: |
           set -euo pipefail
           mkdir -p .gate-reports "${HOME}/bin" "${RUNNER_TEMP}/joern"
-          if ! curl -fsSL --retry 3 "https://github.com/joernio/joern/releases/latest/download/joern-install.sh" -o /tmp/joern-install.sh 2> .gate-reports/joern-install.log; then
-            echo "- [EXECUTION ERROR] Failed to download Joern installer: $(tail -c 800 .gate-reports/joern-install.log)" > .gate-reports/joern-details.txt
+
+          # Tolak tag mengambang (latest) dan pastikan format versi semver valid
+          if [ "${JOERN_VERSION}" = "latest" ] || ! printf '%s' "${JOERN_VERSION}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "- [CONFIG ERROR] joern_version harus versi stabil terpin (contoh: v4.0.697), bukan '${JOERN_VERSION}'." > .gate-reports/joern-details.txt
+            echo "[ERROR] Invalid joern_version: '${JOERN_VERSION}'. Expected pinned tag like v4.0.697." >&2
+            exit 1
+          fi
+
+          if ! curl -fsSL --retry 3 "https://github.com/joernio/joern/releases/download/${JOERN_VERSION}/joern-install.sh" -o /tmp/joern-install.sh 2> .gate-reports/joern-install.log; then
+            echo "- [EXECUTION ERROR] Failed to download Joern installer (${JOERN_VERSION}): $(tail -c 800 .gate-reports/joern-install.log)" > .gate-reports/joern-details.txt
             cat .gate-reports/joern-install.log >&2
             exit 1
           fi
           chmod +x /tmp/joern-install.sh
-          if ! bash /tmp/joern-install.sh --install-dir="${RUNNER_TEMP}/joern" --reinstall >> .gate-reports/joern-install.log 2>&1; then
-            echo "- [EXECUTION ERROR] Failed to install Joern CLI: $(tail -c 800 .gate-reports/joern-install.log)" > .gate-reports/joern-details.txt
+          if ! bash /tmp/joern-install.sh --install-dir="${RUNNER_TEMP}/joern" --version="${JOERN_VERSION}" --reinstall >> .gate-reports/joern-install.log 2>&1; then
+            echo "- [EXECUTION ERROR] Failed to install Joern CLI (${JOERN_VERSION}): $(tail -c 800 .gate-reports/joern-install.log)" > .gate-reports/joern-details.txt
             cat .gate-reports/joern-install.log >&2
             exit 1
           fi
@@ -716,12 +731,21 @@ jobs:
                 2>> "${WORKSPACE_DIR}/.gate-reports/joern.log"
               TAINT_RC=$?
               set -e
+              TAINT_HITS="$(grep -c '^JOERN_TAINT|' "${WORKSPACE_DIR}/.gate-reports/joern-raw.out" || true)"
+              echo "[INFO] Taint script for ${lang} exited ${TAINT_RC}; total JOERN_TAINT lines so far: ${TAINT_HITS}"
               if [ "${TAINT_RC}" -ne 0 ]; then
-                echo "[WARN] Joern CPG taint script for ${lang} exited with code ${TAINT_RC}" >> "${WORKSPACE_DIR}/.gate-reports/joern.log"
+                # Fail-closed: script taint yang error tidak boleh membuat gate lolos diam-diam
+                echo "[ERROR] Joern CPG taint script for ${lang} exited with code ${TAINT_RC}" >> "${WORKSPACE_DIR}/.gate-reports/joern.log"
+                JOERN_SCAN_FAIL="${TAINT_RC}"
               fi
             fi
           done
           popd >/dev/null
+
+          # Tampilkan log Joern di job log agar error script/CPG terlihat tanpa harus download artifact
+          echo "::group::Joern log (tail)"
+          tail -n 200 "${WORKSPACE_DIR}/.gate-reports/joern.log" || true
+          echo "::endgroup::"
 
           # 4. Evaluate all Joern findings against JOERN_MIN_SCORE
           JOERN_SCAN_FAIL="${JOERN_SCAN_FAIL}" python3 - <<'PY'
@@ -904,7 +928,7 @@ jobs:
 
   trivy:
     name: Dependency Scan (Trivy)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -1433,7 +1457,7 @@ jobs:
 
   notify-telegram:
     name: Notify Telegram
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [trufflehog, semgrep, joern, trivy]
     if: always()
     permissions:
