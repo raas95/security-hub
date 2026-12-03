@@ -44,6 +44,11 @@ on:
         type: boolean
         required: false
         default: true
+      joern_blocking:
+        description: "When true, Joern findings with score >= joern_min_score fail the gate. Default false: findings are reported as warnings only."
+        type: boolean
+        required: false
+        default: false
       joern_min_score:
         description: "Minimum Joern finding score (0.0-10.0) that fails the pipeline. Defaults to 5.0."
         type: string
@@ -614,11 +619,13 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
-  # Job 3 - SAST berbasis Code Property Graph + taint analysis. Skor >= joern_min_score memblokir.
+  # Job 3 - SAST berbasis Code Property Graph + taint analysis. Skor >= joern_min_score hanya memblokir
+  #         kalau joern_blocking=true; default-nya cuma warning. Bypass per baris: komentar joern-ignore.
   joern:
     name: Code Scan (Joern)
     runs-on: ubuntu-24.04
-    continue-on-error: true
+    # Tidak memblokir workflow selama joern_blocking=false (termasuk kalau setup Joern gagal)
+    continue-on-error: ${{ !inputs.joern_blocking }}
     concurrency:
       group: joern-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
@@ -722,6 +729,7 @@ jobs:
         env:
           WORKSPACE_DIR: ${{ github.workspace }}
           JOERN_MIN_SCORE: ${{ inputs.joern_min_score }}
+          JOERN_BLOCKING: ${{ inputs.joern_blocking }}
           JOERN_TAGS: ${{ inputs.joern_tags }}
           JOERN_EXCLUDE: ${{ inputs.joern_exclude }}
           USE_HUB_JOERN_RULES: ${{ inputs.use_hub_joern_rules }}
@@ -1105,8 +1113,29 @@ jobs:
             }
           }
 
-          const blocking = findings.filter((f) => f.score >= minScore);
-          console.log(`[${ts}] Total Joern findings: ${findings.length} (Blocking score>=${minScore}: ${blocking.length})`);
+          // Bypass per baris: lewati temuan kalau baris itu atau baris tepat di atasnya berisi "joern-ignore"
+          const ignoreCache = new Map();
+          function hasIgnoreMarker(relPath, lineNo) {
+            if (!ignoreCache.has(relPath)) {
+              let lines = [];
+              try {
+                lines = fs.readFileSync(path.join(workspace, relPath), "utf8").split(/\r?\n/);
+              } catch {
+                // File tidak terbaca: anggap tidak ada marker
+              }
+              ignoreCache.set(relPath, lines);
+            }
+            const lines = ignoreCache.get(relPath);
+            return [lineNo - 1, lineNo - 2].some((i) => i >= 0 && i < lines.length && lines[i].includes("joern-ignore"));
+          }
+          const ignored = findings.filter((f) => hasIgnoreMarker(f.path, f.line));
+          for (const f of ignored) {
+            console.log(`[${ts}] [IGNORED] ${f.path}:${f.line} (${f.rule}) dilewati karena komentar joern-ignore`);
+          }
+          const activeFindings = findings.filter((f) => !ignored.includes(f));
+
+          const blocking = activeFindings.filter((f) => f.score >= minScore);
+          console.log(`[${ts}] Total Joern findings: ${findings.length} (ignored: ${ignored.length}, score>=${minScore}: ${blocking.length})`);
 
           // Gabungkan temuan di file:baris yang sama jadi satu entri laporan
           const grouped = new Map();
@@ -1166,14 +1195,23 @@ jobs:
             fs.writeFileSync(detailsPath, detailLines.join("\n"), "utf8");
           }
 
+          // joern_blocking=false (default): temuan & error scan hanya jadi warning, job tetap hijau
+          const joernBlocking = process.env.JOERN_BLOCKING === "true";
+
           if (blocking.length > 0) {
-            console.error(`[${ts}] [GATE FAILED] Found ${blocking.length} Joern finding(s) with score >= ${minScore}.`);
-            process.exit(1);
+            if (joernBlocking) {
+              console.error(`[${ts}] [GATE FAILED] Found ${blocking.length} Joern finding(s) with score >= ${minScore}.`);
+              process.exit(1);
+            }
+            console.log(`::warning::Joern found ${blocking.length} finding(s) with score >= ${minScore} (non-blocking, joern_blocking=false)`);
           }
 
           if (scanFail !== 0) {
-            console.error(`[${ts}] [ERROR] joern-scan failed with code ${scanFail}.`);
-            process.exit(scanFail);
+            if (joernBlocking) {
+              console.error(`[${ts}] [ERROR] joern-scan failed with code ${scanFail}.`);
+              process.exit(scanFail);
+            }
+            console.log(`::warning::joern-scan failed with code ${scanFail} (non-blocking, joern_blocking=false)`);
           }
           JS
 
@@ -1851,6 +1889,7 @@ jobs:
           TRUFFLEHOG_RESULT: ${{ needs.trufflehog.result }}
           SEMGREP_RESULT: ${{ needs.semgrep.result }}
           JOERN_RESULT: ${{ needs.joern.outputs.outcome || needs.joern.result }}
+          JOERN_BLOCKING: ${{ inputs.joern_blocking }}
           TRIVY_RESULT: ${{ needs.trivy.result }}
           REPO_NAME: ${{ github.repository }}
           SERVER_URL: ${{ github.server_url }}
@@ -1999,7 +2038,13 @@ jobs:
               trivy: trivyParts.join("; "),
             };
 
-            const allOk = resTruffle === "success" && resSemgrep === "success" && resTrivy === "success";
+            // Joern hanya ikut menentukan lolos/blokir kalau joern_blocking=true
+            const joernBlocking = process.env.JOERN_BLOCKING === "true";
+            let joernOverride = "";
+            if (!joernBlocking && resJoern !== "success") joernOverride = "⚠️ Error, cek log (tidak memblokir)";
+            else if (!joernBlocking && toolSummary.joern) joernOverride = "⚠️ Warning (tidak memblokir)";
+            const allOk = resTruffle === "success" && resSemgrep === "success" && resTrivy === "success"
+              && (!joernBlocking || resJoern === "success");
             const headerGh = allOk ? "✅ **Security Gate Passed**" : "🚨 **Security Gate Alert — Merge Blocked**";
             const headerTg = allOk ? "✅ <b>Security Gate Passed</b>" : "🚨 <b>Security Gate Alert</b>";
 
@@ -2011,7 +2056,7 @@ jobs:
               "| :--- | :--- | :--- |",
               `| Secret Scan (TruffleHog) | ${fmtStatus(resTruffle)} | ${toolSummary.truffle || "-"} |`,
               `| Code Scan (Semgrep) | ${fmtStatus(resSemgrep)} | ${toolSummary.semgrep || "-"} |`,
-              `| Code Scan (Joern) | ${fmtStatus(resJoern)} | ${toolSummary.joern || "-"} |`,
+              `| Code Scan (Joern) | ${joernOverride || fmtStatus(resJoern)} | ${toolSummary.joern || "-"} |`,
               `| Dependency Scan (Trivy) | ${fmtStatus(resTrivy)} | ${toolSummary.trivy || "-"} |`,
             ];
             if (dSecret) mdParts.push("", "### 🔑 Secret Leak Details (TruffleHog / Trivy)", "```text", dSecret, "```");
@@ -2020,7 +2065,7 @@ jobs:
             if (dJoern) mdParts.push("", "### 🧠 Code Scan Details (Joern)", "```text", dJoern, "```");
             if (dTrivy) mdParts.push("", "### 📦 Dependency Scan Details (Trivy)", "```text", dTrivy, "```");
             // Panduan bypass, hanya ditampilkan saat gate gagal (dilipat supaya komentar tetap ringkas)
-            if (!allOk) {
+            if (!allOk || joernOverride) {
               mdParts.push(
                 "",
                 "<details>",
@@ -2028,13 +2073,55 @@ jobs:
                 "",
                 "Wajib: tulis alasan bypass di deskripsi PR dan minta approval reviewer.",
                 "",
-                "| Tool | Cara bypass |",
-                "| :--- | :--- |",
-                "| TruffleHog | Tambahkan komentar `trufflehog:ignore` di baris yang berisi secret. Secret yang asli tetap harus di-rotate. |",
-                "| Trivy (CVE) | Tambahkan ID CVE ke file `.trivyignore` di root repo (satu per baris), beri alasan dengan komentar `# ...`. |",
-                "| Trivy (secret) | Tambahkan ID rule secret (mis. `generic-api-key`, lihat log job Trivy) ke `.trivyignore`. |",
-                "| Semgrep | Tambahkan komentar `// nosemgrep` (atau `# nosemgrep` di Python) di baris temuan, atau kecualikan path lewat `.semgrepignore` / input `semgrep_exclude`. |",
-                "| Joern | Kecualikan path lewat `.joernignore` / input `joern_exclude`, atau naikkan input `joern_min_score`. Belum ada ignore per baris. |",
+                "**TruffleHog** - tambahkan komentar `trufflehog:ignore` di baris yang berisi secret (secret asli tetap harus di-rotate):",
+                "```js",
+                "const apiKey = \"sk_test_dummy_untuk_unit_test\"; // trufflehog:ignore",
+                "```",
+                "",
+                "**Trivy (CVE)** - tambahkan ID CVE ke file `.trivyignore` di root repo, satu per baris, dengan alasan:",
+                "```text",
+                "# lodash: fungsi template() yang rentan tidak dipakai, upgrade dijadwalkan sprint depan",
+                "CVE-2021-23337",
+                "```",
+                "",
+                "**Trivy (secret)** - tambahkan ID rule secret (lihat log job Trivy, mis. `generic-api-key`) ke `.trivyignore`:",
+                "```text",
+                "# key dummy untuk unit test, bukan credential asli",
+                "generic-api-key",
+                "```",
+                "",
+                "**Semgrep** - tambahkan komentar `nosemgrep` di baris temuan:",
+                "```js",
+                "el.innerHTML = DOMPurify.sanitize(html); // nosemgrep",
+                "```",
+                "```python",
+                "cursor.execute(query)  # nosemgrep",
+                "```",
+                "atau kecualikan folder lewat file `.semgrepignore` (juga berlaku untuk Joern):",
+                "```text",
+                "tests/",
+                "**/*.mock.ts",
+                "```",
+                "",
+                "**Joern** - tambahkan komentar `joern-ignore` di baris temuan atau tepat di atasnya:",
+                "```js",
+                "// joern-ignore: input sudah divalidasi whitelist di validateCmd()",
+                "execFile(cmd, args);",
+                "```",
+                "atau kecualikan folder lewat file `.joernignore`:",
+                "```text",
+                "tests/",
+                "scripts/dev-only/",
+                "```",
+                "",
+                "**Lewat input workflow** - di file workflow repo kamu yang memanggil Security Gate:",
+                "```yaml",
+                "with:",
+                "  semgrep_exclude: \"tests/,*.mock.ts\"",
+                "  joern_exclude: \"tests/\"",
+                "  joern_blocking: true      # Joern ikut memblokir PR (default: false = warning saja)",
+                "  joern_min_score: \"7.0\"   # kalau joern_blocking aktif, hanya skor >= 7.0 yang memblokir",
+                "```",
                 "",
                 "</details>"
               );
@@ -2086,9 +2173,10 @@ jobs:
             }
 
             // Status line + severity breakdown line per tool
-            function fmtTgLine(label, result, content, summary) {
+            function fmtTgLine(label, result, content, summary, override = "") {
               let status;
-              if (result === "success") status = "✅ Passed";
+              if (override) status = override;
+              else if (result === "success") status = "✅ Passed";
               else if (isExecError(content) && !summary) status = "❌ Failed (execution error)";
               else status = "❌ Failed";
               const lines = [`• <b>${escapeHtml(label)}:</b> ${status}`];
@@ -2111,7 +2199,7 @@ jobs:
               fmtTgLine("Secret Scan (TruffleHog)", resTruffle, dSecret, toolSummary.truffle),
               fmtTgLine("Dependency Scan (Trivy)", resTrivy, dTrivy, toolSummary.trivy),
               fmtTgLine("Code Scan (Semgrep)", resSemgrep, dSemgrep, toolSummary.semgrep),
-              fmtTgLine("Code Scan (Joern)", resJoern, dJoern, toolSummary.joern),
+              fmtTgLine("Code Scan (Joern)", resJoern, dJoern, toolSummary.joern, joernOverride),
               ""
             );
 
