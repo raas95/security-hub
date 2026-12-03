@@ -1042,7 +1042,7 @@ jobs:
               };
               fs.writeFileSync("package-lock.json", JSON.stringify(lockData, null, 2), "utf8");
               console.log(`[INFO] Ephemeral lockfile generated (${Object.keys(packages).length - 1} packages mapped).`);
-              JS
+          JS
             fi
           fi
 
