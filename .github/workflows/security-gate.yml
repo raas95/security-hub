@@ -472,6 +472,8 @@ jobs:
     concurrency:
       group: joern-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
+    outputs:
+      outcome: ${{ (steps.joern-scan.outcome == 'success' || steps.joern-scan.outcome == 'failure') && steps.joern-scan.outcome || 'failure' }}
     permissions:
       contents: read
     steps:
@@ -543,6 +545,7 @@ jobs:
           echo "${JOERN_BIN_DIR}" >> "${GITHUB_PATH}"
 
       - name: Run Joern CPG & SAST Scan
+        id: joern-scan
         shell: bash
         env:
           WORKSPACE_DIR: ${{ github.workspace }}
@@ -1574,7 +1577,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TRUFFLEHOG_RESULT: ${{ needs.trufflehog.result }}
           SEMGREP_RESULT: ${{ needs.semgrep.result }}
-          JOERN_RESULT: ${{ needs.joern.outcome }}
+          JOERN_RESULT: ${{ needs.joern.outputs.outcome || needs.joern.result }}
           TRIVY_RESULT: ${{ needs.trivy.result }}
           REPO_NAME: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
