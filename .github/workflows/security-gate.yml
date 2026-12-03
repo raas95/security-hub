@@ -541,14 +541,23 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .gate-reports
-          JOERN_SCAN_BIN="$(find "${HOME}/.joern-cache" -type f -name "joern-scan" | head -n 1)"
-          if [ -z "${JOERN_SCAN_BIN}" ]; then
-            echo "- [EXECUTION ERROR] joern-scan binary not found after installation." > .gate-reports/joern-details.txt
+          # joern-install.sh --install-dir=X extracts to X/joern-cli. Prefer that directory; otherwise
+          # pick the first directory holding BOTH joern and joern-scan (find order is not deterministic,
+          # and a stray joern-scan elsewhere would leave `joern` off PATH -> exit 127).
+          JOERN_BIN_DIR=""
+          for cand in "${HOME}/.joern-cache/joern-cli" $(find "${HOME}/.joern-cache" -name "joern-scan" \( -type f -o -type l \) -exec dirname {} \; 2>/dev/null | sort -u); do
+            if [ -e "${cand}/joern" ] && [ -e "${cand}/joern-scan" ]; then
+              JOERN_BIN_DIR="${cand}"
+              break
+            fi
+          done
+          if [ -z "${JOERN_BIN_DIR}" ]; then
+            echo "- [EXECUTION ERROR] joern/joern-scan binaries not found after installation." > .gate-reports/joern-details.txt
             cat .gate-reports/joern-install.log >&2 || true
             exit 1
           fi
-          JOERN_BIN_DIR="$(dirname "${JOERN_SCAN_BIN}")"
           chmod +x "${JOERN_BIN_DIR}/joern" "${JOERN_BIN_DIR}/joern-scan" || true
+          echo "[INFO] Using Joern from ${JOERN_BIN_DIR}"
           echo "${JOERN_BIN_DIR}" >> "${GITHUB_PATH}"
 
       - name: Run Joern CPG & SAST Scan
