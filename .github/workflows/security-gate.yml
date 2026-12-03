@@ -83,13 +83,13 @@ on:
         description: "Target Telegram Chat ID for notifications (optional)"
         required: false
 
-# Minimal default permissions across all scanner jobs
+# Permission minimal default untuk semua job scanner
 permissions:
   contents: read
 
 env:
-  # Shared remediation guidance for Semgrep & Joern findings (single source of truth).
-  # Matched first by CWE id (Semgrep metadata), then by keyword in rule id / title / message.
+  # Daftar solusi bersama untuk temuan Semgrep & Joern (satu sumber, dipakai kedua job).
+  # Dicocokkan dulu lewat nomor CWE (metadata Semgrep), lalu lewat kata kunci di rule id / judul / pesan.
   GATE_REMEDIATION: >-
     [
       {"cwe":["CWE-89"],"kw":["sql-injection","sql injection","sqli","sql-string-concat","formatted-sql"],
@@ -137,7 +137,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          # Fetch full commit history so TruffleHog can accurately scan commit diffs
+          # Ambil seluruh riwayat commit supaya TruffleHog bisa scan diff tiap commit dengan akurat
           fetch-depth: 0
 
       # Tentukan range commit PR, scan seluruh history branch, lalu pisahkan temuan baru vs lama
@@ -154,10 +154,10 @@ jobs:
           set -euo pipefail
           mkdir -p .gate-reports
 
-          # Scan the full history reachable from the PR/push head (only that branch, so secrets on
-          # unrelated branches are ignored). Findings are then classified by commit:
-          #   - commit introduced by this PR/push (base..head) -> ERROR (fails the gate)
-          #   - commit from older history                     -> WARNING (reported, does not fail)
+          # Scan seluruh riwayat yang bisa dicapai dari HEAD PR/push (hanya branch itu, jadi secret di
+          # branch lain diabaikan). Temuan lalu diklasifikasikan berdasarkan commit-nya:
+          #   - commit dari PR/push ini (base..head) -> ERROR (gate gagal)
+          #   - commit dari riwayat lama             -> WARNING (dilaporkan, tidak menggagalkan)
           BRANCH_ARGS=()
           RANGE_BASE=""
           RANGE_HEAD=""
@@ -170,8 +170,8 @@ jobs:
             RANGE_BASE="${PUSH_BEFORE}"; RANGE_HEAD="${PUSH_AFTER}"
           fi
 
-          # List of commits that count as "new". Empty range (e.g. first push of a branch) means
-          # every finding is treated as new, matching the previous full-history behavior.
+          # Daftar commit yang dihitung "baru". Range kosong (mis. push pertama sebuah branch) berarti
+          # semua temuan dianggap baru, sama seperti perilaku lama (scan seluruh riwayat).
           : > .gate-reports/trufflehog-new-commits.txt
           if [ -n "${RANGE_BASE}" ]; then
             if ! git rev-list "${RANGE_BASE}..${RANGE_HEAD}" > .gate-reports/trufflehog-new-commits.txt; then
@@ -184,7 +184,7 @@ jobs:
           fi
           echo "TruffleHog results=${TRUFFLEHOG_RESULTS} branch=${BRANCH_ARGS[*]:-all} new_range=${RANGE_BASE:-none}..${RANGE_HEAD:-none}"
 
-          # No --fail: the classifier below decides the exit code. A non-zero exit here is a scan error.
+          # Tanpa --fail: kode exit ditentukan oleh klasifikasi di bawah. Exit non-zero di sini = scan error.
           set +e
           docker run --rm \
             -v "${WORKSPACE_DIR}:/workdir" \
@@ -216,7 +216,7 @@ jobs:
               try {
                 findings.push(JSON.parse(trimmed));
               } catch {
-                // Skip malformed JSONL line
+                // Lewati baris JSONL yang rusak
               }
             }
           }
@@ -297,7 +297,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Run directly on the runner (instead of an Alpine container) so bash & upload-artifact are always available
+      # Jalankan langsung di runner (bukan container Alpine) supaya bash & upload-artifact selalu tersedia
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -326,17 +326,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .gate-reports
-          # Ensure error details are always recorded even if the step fails before result evaluation
+          # Pastikan detail error selalu tercatat walaupun step gagal sebelum hasil dievaluasi
           trap 'rc=$?; if [ $rc -ne 0 ] && [ ! -s .gate-reports/semgrep-details.txt ]; then echo "- [EXECUTION ERROR] Semgrep step failed (exit $rc) before evaluating results. Check workflow run logs." > .gate-reports/semgrep-details.txt; fi' EXIT
 
-          # Build --config arguments safely via array (without eval)
+          # Susun argumen --config dengan aman lewat array (tanpa eval)
           CONFIG_ARGS=()
           for cfg in ${SEMGREP_CONFIG}; do
             CONFIG_ARGS+=("--config" "${cfg}")
           done
 
-          # Automatically load local custom rules from the caller repo if present,
-          # or fall back to baseline custom rules from secret-hub-private without modifying the caller repo.
+          # Otomatis pakai rule custom milik repo pemanggil kalau ada,
+          # kalau tidak ada pakai rule bawaan dari secret-hub-private tanpa mengubah repo pemanggil.
           if [ -f ".semgrep.yml" ]; then
             CONFIG_ARGS+=("--config" ".semgrep.yml")
           elif [ -f ".semgrep.yaml" ]; then
@@ -429,7 +429,7 @@ jobs:
             CONFIG_ARGS+=("--config" ".semgrep")
           fi
 
-          # Build optional --exclude arguments (comma-separated) + exclude internal report directory
+          # Susun argumen --exclude opsional (dipisah koma) + kecualikan folder laporan internal
           EXCLUDE_ARGS=("--exclude" ".gate-reports")
           if [ -n "${SEMGREP_EXCLUDE}" ]; then
             IFS=',' read -ra EXCLUDE_LIST <<< "${SEMGREP_EXCLUDE}"
@@ -441,13 +441,13 @@ jobs:
             done
           fi
 
-          # Run Semgrep without exiting immediately so errors/findings can still be reported to PR/Telegram
+          # Jalankan Semgrep tanpa langsung keluar supaya error/temuan tetap bisa dilaporkan ke PR/Telegram
           set +e
           semgrep scan "${CONFIG_ARGS[@]}" "${EXCLUDE_ARGS[@]}" --json -o result.json 2> .gate-reports/semgrep.log
           SEMGREP_EXIT=$?
           set -e
 
-          # Fail the job if findings match SEMGREP_FAIL_SEVERITIES or an execution error occurred
+          # Gagalkan job kalau ada temuan dengan severity di SEMGREP_FAIL_SEVERITIES atau terjadi error eksekusi
           SEMGREP_EXIT="${SEMGREP_EXIT}" node - <<'JS'
           const fs = require("fs");
 
@@ -520,7 +520,7 @@ jobs:
           } catch (exc) {
             console.error(`[${ts}] [WARN] Invalid GATE_REMEDIATION JSON: ${exc.message}`);
           }
-          // Pick remediation by CWE first, then by keyword in rule id / message
+          // Pilih solusi lewat CWE dulu, lalu lewat kata kunci di rule id / pesan
           function findRemediation(cwes, text) {
             const hay = text.toLowerCase();
             const byCwe = remediation.find((r) => (r.cwe || []).some((c) => cwes.has(c)));
@@ -556,7 +556,7 @@ jobs:
               for (const m of String(c).match(/CWE-\d+/g) || []) g.cwes.add(m);
             }
             g.refs.push(...asList(meta.references), ...asList(meta["source-rule-url"]), ...asList(meta.source));
-            // Semgrep autofix suggestion (rule `fix:`), when the rule provides one
+            // Saran perbaikan otomatis dari Semgrep (field `fix:` di rule), kalau rule-nya menyediakan
             if (!g.fixCode && typeof item.extra?.fix === "string") g.fixCode = item.extra.fix.trim().slice(0, 200);
           }
 
@@ -703,9 +703,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .gate-reports
-          # joern-install.sh --install-dir=X extracts to X/joern-cli. Prefer that directory; otherwise
-          # pick the first directory holding BOTH joern and joern-scan (find order is not deterministic,
-          # and a stray joern-scan elsewhere would leave `joern` off PATH -> exit 127).
+          # joern-install.sh --install-dir=X mengekstrak ke X/joern-cli. Utamakan folder itu; kalau tidak ada,
+          # pilih folder pertama yang berisi joern DAN joern-scan (urutan find tidak pasti, dan joern-scan
+          # nyasar di tempat lain bisa membuat `joern` tidak ada di PATH -> exit 127).
           JOERN_BIN_DIR=""
           for cand in "${HOME}/.joern-cache/joern-cli" $(find "${HOME}/.joern-cache" -name "joern-scan" \( -type f -o -type l \) -exec dirname {} \; 2>/dev/null | sort -u); do
             if [ -e "${cand}/joern" ] && [ -e "${cand}/joern-scan" ]; then
@@ -738,8 +738,8 @@ jobs:
           mkdir -p .gate-reports /tmp/joern-stage /tmp/joern-workdir
           trap 'rc=$?; if [ $rc -ne 0 ] && [ ! -s "${WORKSPACE_DIR}/.gate-reports/joern-details.txt" ]; then echo "- [EXECUTION ERROR] Joern step failed (exit $rc) before evaluating results. Check workflow run logs." > "${WORKSPACE_DIR}/.gate-reports/joern-details.txt"; fi' EXIT
 
-          # 1. Stage source files by language into /tmp/joern-stage/<lang> so multi-language repos
-          #    are fully scanned and dependency/build directories are cleanly excluded.
+          # 1. Salin file sumber per bahasa ke /tmp/joern-stage/<lang> supaya repo multi-bahasa
+          #    ter-scan semua dan folder dependency/build tidak ikut.
           node - <<'JS'
           const fs = require("fs");
           const path = require("path");
@@ -850,7 +850,7 @@ jobs:
           fi
           echo "[INFO] Languages detected for Joern scan: ${LANGS}"
 
-          # 2. Prepare CPG taint analysis script (caller repo local .joern.sc or hub built-in)
+          # 2. Siapkan script taint analysis CPG (.joern.sc milik repo pemanggil atau bawaan hub)
           TAINT_SCRIPT=""
           if [ -f "${WORKSPACE_DIR}/.joern.sc" ]; then
             TAINT_SCRIPT="${WORKSPACE_DIR}/.joern.sc"
@@ -948,7 +948,7 @@ jobs:
           SCALA
           fi
 
-          # 3. Execute joern-scan (QueryDB) + CPG taint script per detected language
+          # 3. Jalankan joern-scan (QueryDB) + script taint CPG untuk tiap bahasa yang terdeteksi
           : > "${WORKSPACE_DIR}/.gate-reports/joern-raw.out"
           : > "${WORKSPACE_DIR}/.gate-reports/joern.log"
           TAG_ARGS=()
@@ -1000,7 +1000,7 @@ jobs:
           tail -n 200 "${WORKSPACE_DIR}/.gate-reports/joern.log" || true
           echo "::endgroup::"
 
-          # 4. Evaluate all Joern findings against JOERN_MIN_SCORE
+          # 4. Evaluasi semua temuan Joern terhadap ambang JOERN_MIN_SCORE
           JOERN_SCAN_FAIL="${JOERN_SCAN_FAIL}" node - <<'JS'
           const fs = require("fs");
           const path = require("path");
@@ -1054,7 +1054,7 @@ jobs:
                 return lines[lineNo - 1].trim().slice(0, 200);
               }
             } catch {
-              // Ignore unreadable source lines
+              // Abaikan baris kode yang tidak bisa dibaca
             }
             return "";
           }
@@ -1160,7 +1160,7 @@ jobs:
           } catch (exc) {
             console.error(`[${ts}] [WARN] Invalid GATE_REMEDIATION JSON: ${exc.message}`);
           }
-          // Joern findings carry no CWE: match remediation by keyword in rule id / title
+          // Temuan Joern tidak punya CWE: cocokkan solusi lewat kata kunci di rule id / judul
           function findRemediation(text) {
             const hay = text.toLowerCase();
             const hit = remediation.find((r) => (r.kw || []).some((k) => hay.includes(k)));
@@ -1239,8 +1239,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .gate-reports
-          # Trivy fs requires a lockfile for Node.js. If the repo only has package.json
-          # without a lockfile, generate an ephemeral lockfile on the runner (without altering the repo).
+          # Trivy fs butuh lockfile untuk Node.js. Kalau repo hanya punya package.json
+          # tanpa lockfile, buat lockfile sementara di runner (repo tidak diubah).
           if [ -f "package.json" ] && [ ! -f "package-lock.json" ] && [ ! -f "yarn.lock" ] && [ ! -f "pnpm-lock.yaml" ]; then
             echo "[INFO] package.json found without a lockfile; generating ephemeral lockfile for Trivy scan..."
             if ! npm install --package-lock-only --ignore-scripts --legacy-peer-deps --no-audit --no-fund >/dev/null 2>&1; then
@@ -1289,7 +1289,7 @@ jobs:
           fi
 
       - name: Run Trivy Vulnerability and Secret Scan
-        # Pin to commit SHA (v0.36.0) — trivy-action tags were previously force-pushed during a supply-chain incident
+        # Pin ke commit SHA (v0.36.0) - tag trivy-action pernah di-force-push saat insiden supply-chain
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
           scan-type: fs
@@ -1298,8 +1298,8 @@ jobs:
           format: json
           output: .gate-reports/trivy-results.json
           exit-code: "0"
-          # Include full package list + Relationship field (direct/indirect) so notifications
-          # can display direct dependencies concisely
+          # Sertakan daftar paket lengkap + field Relationship (direct/indirect) supaya notifikasi
+          # bisa menampilkan dependency direct secara ringkas
           list-all-pkgs: "true"
 
       # Kelompokkan CVE per paket, cari versi pengganti, uji ulang kandidat, tulis laporan
@@ -1734,8 +1734,8 @@ jobs:
               return "No fix available";
             }
 
-            // Locate where a direct dependency is declared (manifest file + line) so the PR comment
-            // can point developers to the exact line to change. Falls back to the lockfile line from Trivy.
+            // Cari tempat dependency direct dideklarasikan (file manifest + baris) supaya komentar PR
+            // bisa menunjuk baris persis yang perlu diubah. Kalau tidak ketemu, pakai baris di lockfile dari Trivy.
             const MANIFESTS = {
               npm: ["package.json"],
               pypi: ["requirements.txt", "pyproject.toml", "Pipfile", "setup.py"],
@@ -1762,7 +1762,7 @@ jobs:
               if (eco === "npm" || eco === "composer") return new RegExp(`"${escRe(pkg)}"\\s*:`);
               if (eco === "gomod") return new RegExp(`(^|\\s)${escRe(pkg)}\\s+v\\d`);
               if (eco === "pypi") {
-                // PyPI treats '-', '_' and '.' as equivalent in package names
+                // PyPI menganggap '-', '_' dan '.' sama di nama paket
                 const name = String(pkg).split(/[-_.]+/).map(escRe).join("[-_.]");
                 return new RegExp(`^\\s*["']?${name}\\s*(?:[\\[=<>~!;,"' ]|$)`, "i");
               }
@@ -1964,10 +1964,10 @@ jobs:
             dJoern = withFallback(dJoern, resJoern);
             dTrivy = withFallback(dTrivy, !dTrivySecret ? resTrivy : "success");
 
-            // ---- Severity breakdown per tool (parsed from each scanner's detail report) ----
+            // ---- Rincian severity per tool (dibaca dari laporan detail tiap scanner) ----
             const SEV_LEVELS = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
             const EXEC_ERR_RE = /^-\s*(\[(EXECUTION|CONFIG|JOERN|SEMGREP) ERROR\]|Details unavailable)/;
-            // Semgrep uses ERROR/WARNING/INFO; map to the common scale used by the other tools
+            // Semgrep memakai ERROR/WARNING/INFO; disamakan ke skala yang dipakai tool lain
             const SEMGREP_SEV = { ERROR: "HIGH", WARNING: "MEDIUM", INFO: "LOW" };
 
             function newCounts() {
@@ -1984,7 +1984,7 @@ jobs:
             const rawTrivy = readReport("trivy-details.txt");
             const rawTrivyTransitive = readReport("trivy-transitive-details.txt");
 
-            // TruffleHog secrets carry no severity: report new secrets (verified) + old-history warnings
+            // Secret TruffleHog tidak punya severity: laporkan secret baru (berapa verified) + warning history lama
             const truffleNew = entryLines(rawTruffle);
             const truffleVerified = truffleNew.filter((l) => l.includes("(Verified)")).length;
             const trivySecretCounts = newCounts();
@@ -2010,7 +2010,7 @@ jobs:
               if (m) joernCounts[m[1]] += 1;
             }
 
-            // Trivy: count CVEs per severity from "— N CVE(s) (2 CRITICAL, 1 HIGH)" headers
+            // Trivy: hitung CVE per severity dari header "— N CVE(s) (2 CRITICAL, 1 HIGH)"
             function countTrivyCves(content) {
               const counts = newCounts();
               const pkgs = entryLines(content);
@@ -2024,7 +2024,7 @@ jobs:
               }
               return { counts, pkgs: pkgs.length };
             }
-            // Numbers are CVE counts (one package can have many CVEs), split by direct vs transitive
+            // Angka = jumlah CVE (satu paket bisa punya banyak CVE), dipisah antara direct dan transitive
             const trivyDirect = countTrivyCves(rawTrivy);
             const trivyTransitive = countTrivyCves(rawTrivyTransitive);
             const trivyParts = [];
@@ -2071,56 +2071,54 @@ jobs:
                 "<details>",
                 "<summary>🔓 Cara bypass (hanya untuk false positive / risiko yang sudah diterima)</summary>",
                 "",
-                "Wajib: tulis alasan bypass di deskripsi PR dan minta approval reviewer.",
+                "Bypass hanya untuk temuan yang **salah deteksi** atau **risikonya sudah diterima**. Wajib tulis alasannya di deskripsi PR dan minta approval reviewer.",
                 "",
-                "**TruffleHog** - tambahkan komentar `trufflehog:ignore` di baris yang berisi secret (secret asli tetap harus di-rotate):",
+                "Semua perubahan di bawah dilakukan di **repo yang sedang di-PR ini**, bukan di repo Security Gate.",
+                "",
+                "**1. TruffleHog: secret yang ternyata bukan secret asli** (mis. key palsu untuk testing)",
+                "Tambahkan komentar `trufflehog:ignore` di akhir baris itu. Kalau ternyata secret asli, jangan di-bypass: hapus dan ganti (rotate) secret-nya.",
                 "```js",
                 "const apiKey = \"sk_test_dummy_untuk_unit_test\"; // trufflehog:ignore",
                 "```",
                 "",
-                "**Trivy (CVE)** - tambahkan ID CVE ke file `.trivyignore` di root repo, satu per baris, dengan alasan:",
+                "**2. Trivy: library kena CVE, tapi belum bisa di-upgrade**",
+                "Contoh: bagian library yang rentan tidak dipakai, atau upgrade-nya merusak aplikasi. Buat file `.trivyignore` di folder paling atas repo ini, lalu tulis nomor CVE dari laporan di atas. Baris yang diawali `#` adalah catatan alasan.",
                 "```text",
                 "# lodash: fungsi template() yang rentan tidak dipakai, upgrade dijadwalkan sprint depan",
                 "CVE-2021-23337",
                 "```",
                 "",
-                "**Trivy (secret)** - tambahkan ID rule secret (lihat log job Trivy, mis. `generic-api-key`) ke `.trivyignore`:",
+                "**3. Trivy: sesuatu dianggap secret, padahal bukan**",
+                "Di laporan secret, nama rule-nya ada dalam tanda kurung, mis. `Secret config.js:12 (generic-api-key)`. Tulis nama rule itu di `.trivyignore`:",
                 "```text",
-                "# key dummy untuk unit test, bukan credential asli",
+                "# config.js berisi key palsu untuk unit test",
                 "generic-api-key",
                 "```",
                 "",
-                "**Semgrep** - tambahkan komentar `nosemgrep` di baris temuan:",
+                "**4. Semgrep: baris kode dianggap berbahaya, padahal sudah aman**",
+                "Tambahkan komentar `nosemgrep` di akhir baris itu:",
                 "```js",
                 "el.innerHTML = DOMPurify.sanitize(html); // nosemgrep",
                 "```",
-                "```python",
-                "cursor.execute(query)  # nosemgrep",
-                "```",
-                "atau kecualikan folder lewat file `.semgrepignore` (juga berlaku untuk Joern):",
-                "```text",
-                "tests/",
-                "**/*.mock.ts",
-                "```",
                 "",
-                "**Joern** - tambahkan komentar `joern-ignore` di baris temuan atau tepat di atasnya:",
+                "**5. Joern: alur data dianggap berbahaya, padahal input sudah dicek**",
+                "Tambahkan komentar `joern-ignore` di baris itu atau satu baris di atasnya, sekalian tulis alasannya:",
                 "```js",
-                "// joern-ignore: input sudah divalidasi whitelist di validateCmd()",
+                "// joern-ignore: cmd sudah dicek dengan whitelist di validateCmd()",
                 "execFile(cmd, args);",
                 "```",
-                "atau kecualikan folder lewat file `.joernignore`:",
+                "",
+                "**6. Temuan ada di folder yang bukan kode produksi** (test, contoh, script lokal)",
+                "Kecualikan foldernya. Tulis di file `.semgrepignore` (dipakai Semgrep dan Joern):",
                 "```text",
                 "tests/",
-                "scripts/dev-only/",
+                "examples/",
                 "```",
-                "",
-                "**Lewat input workflow** - di file workflow repo kamu yang memanggil Security Gate:",
+                "Atau tulis di file workflow repo ini yang memanggil Security Gate (mis. `.github/workflows/security.yml`), di bagian `with:`:",
                 "```yaml",
                 "with:",
-                "  semgrep_exclude: \"tests/,*.mock.ts\"",
-                "  joern_exclude: \"tests/\"",
-                "  joern_blocking: true      # Joern ikut memblokir PR (default: false = warning saja)",
-                "  joern_min_score: \"7.0\"   # kalau joern_blocking aktif, hanya skor >= 7.0 yang memblokir",
+                "  semgrep_exclude: \"tests/,examples/\"   # folder yang dilewati Semgrep",
+                "  joern_exclude: \"tests/,examples/\"     # folder yang dilewati Joern",
                 "```",
                 "",
                 "</details>"
@@ -2154,7 +2152,7 @@ jobs:
                     const commentData = await resp.json();
                     prCommentUrl = commentData.html_url || "";
                   } catch {
-                    // Fallback to PR URL
+                    // Kalau gagal, pakai URL PR sebagai cadangan
                   }
                   console.log(`[${ts}] [run_id=${runId}] Summary comment posted to PR #${prNumber}.`);
                 }
@@ -2172,7 +2170,7 @@ jobs:
               return (content || "").split(/\r?\n/).some((l) => EXEC_ERR_RE.test(l));
             }
 
-            // Status line + severity breakdown line per tool
+            // Baris status + baris rincian severity per tool
             function fmtTgLine(label, result, content, summary, override = "") {
               let status;
               if (override) status = override;
