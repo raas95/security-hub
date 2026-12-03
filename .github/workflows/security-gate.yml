@@ -1068,6 +1068,7 @@ jobs:
 
           (async () => {
             const ts = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+            try {
             const reportPath = ".gate-reports/trivy-results.json";
             if (!fs.existsSync(reportPath)) {
               console.error(`[${ts}] [ERROR] File ${reportPath} not found.`);
@@ -1515,8 +1516,27 @@ jobs:
             }
 
             console.log(`[${ts}] No HIGH/CRITICAL findings from Trivy.`);
+            } catch (exc) {
+              const errMsg = exc && exc.stack ? exc.stack.split("\n").slice(0, 3).join(" | ") : String(exc);
+              console.error(`[${ts}] [ERROR] Trivy evaluation failed: ${errMsg}`);
+              fs.mkdirSync(".gate-reports", { recursive: true });
+              fs.writeFileSync(
+                ".gate-reports/trivy-details.txt",
+                `- [EXECUTION ERROR] Trivy evaluation failed: ${exc && exc.message ? exc.message : String(exc)}`,
+                "utf8"
+              );
+              process.exit(1);
+            }
           })();
           JS
+
+      - name: Record Trivy Failure Fallback
+        if: failure()
+        run: |
+          mkdir -p .gate-reports
+          if [ ! -s .gate-reports/trivy-details.txt ] && [ ! -s .gate-reports/trivy-secret-details.txt ]; then
+            echo "- [EXECUTION ERROR] Trivy scan step failed before evaluation. Check workflow run logs." > .gate-reports/trivy-details.txt
+          fi
 
       - name: Upload Trivy Report
         if: always()
