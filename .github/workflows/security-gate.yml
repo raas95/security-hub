@@ -91,29 +91,53 @@ jobs:
           set -euo pipefail
           mkdir -p .gate-reports
 
-          # Scope scanning to the commits in this PR/push only, preventing secrets on unrelated
-          # branches (e.g. test branches) from failing unrelated PRs.
-          RANGE_ARGS=()
+          # Scan the full history reachable from the PR/push head (only that branch, so secrets on
+          # unrelated branches are ignored). Findings are then classified by commit:
+          #   - commit introduced by this PR/push (base..head) -> ERROR (fails the gate)
+          #   - commit from older history                     -> WARNING (reported, does not fail)
+          BRANCH_ARGS=()
+          RANGE_BASE=""
+          RANGE_HEAD=""
           if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
-            RANGE_ARGS=(--since-commit "${PR_BASE_SHA}" --branch "${PR_HEAD_SHA}")
+            BRANCH_ARGS=(--branch "${PR_HEAD_SHA}")
+            RANGE_BASE="${PR_BASE_SHA}"; RANGE_HEAD="${PR_HEAD_SHA}"
           elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] \
                && [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
-            RANGE_ARGS=(--since-commit "${PUSH_BEFORE}" --branch "${PUSH_AFTER}")
+            BRANCH_ARGS=(--branch "${PUSH_AFTER}")
+            RANGE_BASE="${PUSH_BEFORE}"; RANGE_HEAD="${PUSH_AFTER}"
           fi
-          echo "TruffleHog results=${TRUFFLEHOG_RESULTS} range=${RANGE_ARGS[*]:-full-history}"
 
+          # List of commits that count as "new". Empty range (e.g. first push of a branch) means
+          # every finding is treated as new, matching the previous full-history behavior.
+          : > .gate-reports/trufflehog-new-commits.txt
+          if [ -n "${RANGE_BASE}" ]; then
+            if ! git rev-list "${RANGE_BASE}..${RANGE_HEAD}" > .gate-reports/trufflehog-new-commits.txt; then
+              echo "::error::Failed to resolve commit range ${RANGE_BASE}..${RANGE_HEAD}"
+              echo "- [EXECUTION ERROR] TruffleHog: failed to resolve commit range" > .gate-reports/trufflehog-details.txt
+              exit 1
+            fi
+          else
+            echo "ALL" > .gate-reports/trufflehog-new-commits.txt
+          fi
+          echo "TruffleHog results=${TRUFFLEHOG_RESULTS} branch=${BRANCH_ARGS[*]:-all} new_range=${RANGE_BASE:-none}..${RANGE_HEAD:-none}"
+
+          # No --fail: the classifier below decides the exit code. A non-zero exit here is a scan error.
           set +e
           docker run --rm \
             -v "${WORKSPACE_DIR}:/workdir" \
             ghcr.io/trufflesecurity/trufflehog:3.88.0 \
             git file:///workdir \
-            "${RANGE_ARGS[@]}" \
+            "${BRANCH_ARGS[@]}" \
             --results="${TRUFFLEHOG_RESULTS}" \
             --no-update \
-            --json \
-            --fail > .gate-reports/trufflehog.jsonl
+            --json > .gate-reports/trufflehog.jsonl
           SCAN_EXIT=$?
           set -e
+          if [ "${SCAN_EXIT}" -ne 0 ]; then
+            echo "::error::TruffleHog scan failed (exit ${SCAN_EXIT})"
+            echo "- [EXECUTION ERROR] TruffleHog scan failed (exit ${SCAN_EXIT}). Check workflow logs." > .gate-reports/trufflehog-details.txt
+            exit "${SCAN_EXIT}"
+          fi
 
           node - <<'JS'
           const fs = require("fs");
@@ -140,7 +164,13 @@ jobs:
             return `${s.slice(0, 4)}****${s.slice(-4)}`;
           }
 
-          const lines = [];
+          const commitList = fs.readFileSync(".gate-reports/trufflehog-new-commits.txt", "utf8")
+            .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+          const allNew = commitList.includes("ALL");
+          const newCommits = new Set(commitList);
+
+          const newLines = [];
+          const historyLines = [];
           const seen = new Set();
           for (const item of findings) {
             const detector = item.DetectorName || "Unknown";
@@ -149,29 +179,43 @@ jobs:
             const gitMeta = item.SourceMetadata?.Data?.Git || {};
             const filePath = gitMeta.file || "unknown";
             const lineNo = gitMeta.line ?? "?";
-            const key = `${detector}\0${filePath}\0${lineNo}\0${raw}`;
+            const commit = gitMeta.commit || "";
+            const isNew = allNew || !commit || newCommits.has(commit);
+            const key = `${isNew}\0${detector}\0${filePath}\0${lineNo}\0${raw}`;
             if (seen.has(key)) continue;
             seen.add(key);
 
             const statusTag = verified ? "Verified" : "Unverified";
             const masked = maskSecret(raw);
-            lines.push(`- ${filePath}:${lineNo} | ${detector} (${statusTag}) | Value: ${masked}`);
-            console.log(`[SECRET] ${filePath}:${lineNo} | ${detector} (${statusTag}) | Value: ${masked}`);
+            const shortSha = commit ? commit.slice(0, 7) : "unknown";
+            const entry = `${filePath}:${lineNo} | ${detector} (${statusTag}) | commit ${shortSha} | Value: ${masked}`;
+            if (isNew) {
+              newLines.push(`- ${entry}`);
+              console.log(`::error file=${filePath},line=${lineNo}::[NEW SECRET] ${detector} (${statusTag}) in commit ${shortSha}`);
+            } else {
+              historyLines.push(`- [HISTORY] ${entry}`);
+              console.log(`::warning file=${filePath},line=${lineNo}::[HISTORY SECRET] ${detector} (${statusTag}) in old commit ${shortSha} - rotate it`);
+            }
           }
 
-          if (lines.length > 0) {
-            fs.writeFileSync(".gate-reports/trufflehog-details.txt", lines.join("\n"), "utf8");
+          if (newLines.length > 0) {
+            fs.writeFileSync(".gate-reports/trufflehog-details.txt", newLines.join("\n"), "utf8");
           }
+          if (historyLines.length > 0) {
+            fs.writeFileSync(".gate-reports/trufflehog-history-details.txt", historyLines.join("\n"), "utf8");
+          }
+          console.log(`TruffleHog: ${newLines.length} new (error), ${historyLines.length} history (warning)`);
+          process.exit(newLines.length > 0 ? 1 : 0);
           JS
-
-          exit "${SCAN_EXIT}"
 
       - name: Upload TruffleHog Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: trufflehog-report
-          path: .gate-reports/trufflehog-details.txt
+          path: |
+            .gate-reports/trufflehog-details.txt
+            .gate-reports/trufflehog-history-details.txt
           if-no-files-found: ignore
           retention-days: 1
 
@@ -1155,8 +1199,11 @@ jobs:
               const target = result.Target || "unknown";
               const eco = detectEcosystem(result.Type || "", target);
               const relationships = new Map();
+              const lockLines = new Map();
               for (const p of result.Packages || []) {
                 if (p.ID) relationships.set(p.ID, (p.Relationship || "").toLowerCase());
+                const startLine = p.Locations?.[0]?.StartLine;
+                if (p.ID && startLine) lockLines.set(p.ID, startLine);
               }
 
               for (const vuln of result.Vulnerabilities || []) {
@@ -1167,10 +1214,11 @@ jobs:
                 const installed = vuln.InstalledVersion || "?";
                 const fixed = vuln.FixedVersion || "";
                 const title = shortTitle(vuln.Title || vuln.Description);
-                const rel = relationships.get(vuln.PkgID || `${pkg}@${installed}`) || "";
+                const pkgId = vuln.PkgID || `${pkg}@${installed}`;
+                const rel = relationships.get(pkgId) || "";
                 const gKey = JSON.stringify([target, eco, pkg, installed, rel]);
                 if (!vulnGroups.has(gKey)) {
-                  vulnGroups.set(gKey, { key: [target, eco, pkg, installed, rel], items: [] });
+                  vulnGroups.set(gKey, { key: [target, eco, pkg, installed, rel], items: [], lockLine: lockLines.get(pkgId) || null });
                 }
                 vulnGroups.get(gKey).items.push({ sev, cve, fixed, title });
                 console.log(`[TRIVY-VULN] [${sev}] ${pkg}@${installed} (${cve}) in ${target} [${rel || "unknown"}] | Fix: ${fixed || "-"}`);
@@ -1492,9 +1540,58 @@ jobs:
               return "No fix available";
             }
 
+            // Locate where a direct dependency is declared (manifest file + line) so the PR comment
+            // can point developers to the exact line to change. Falls back to the lockfile line from Trivy.
+            const MANIFESTS = {
+              npm: ["package.json"],
+              pypi: ["requirements.txt", "pyproject.toml", "Pipfile", "setup.py"],
+              gomod: ["go.mod"],
+              composer: ["composer.json"],
+            };
+            const manifestCache = new Map();
+            function readManifestLines(relPath) {
+              if (!manifestCache.has(relPath)) {
+                let lines = null;
+                try {
+                  if (fs.existsSync(relPath)) lines = fs.readFileSync(relPath, "utf8").split(/\r?\n/);
+                } catch (exc) {
+                  console.error(`[${ts}] [WARN] Failed to read manifest ${relPath}: ${exc.message}`);
+                }
+                manifestCache.set(relPath, lines);
+              }
+              return manifestCache.get(relPath);
+            }
+            function escRe(s) {
+              return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            }
+            function manifestPattern(eco, pkg) {
+              if (eco === "npm" || eco === "composer") return new RegExp(`"${escRe(pkg)}"\\s*:`);
+              if (eco === "gomod") return new RegExp(`(^|\\s)${escRe(pkg)}\\s+v\\d`);
+              if (eco === "pypi") {
+                // PyPI treats '-', '_' and '.' as equivalent in package names
+                const name = String(pkg).split(/[-_.]+/).map(escRe).join("[-_.]");
+                return new RegExp(`^\\s*["']?${name}\\s*(?:[\\[=<>~!;,"' ]|$)`, "i");
+              }
+              return null;
+            }
+            function locateDependency(target, eco, pkg, lockLine) {
+              const dir = path.dirname(target);
+              const re = manifestPattern(eco, pkg);
+              if (re) {
+                for (const name of MANIFESTS[eco] || []) {
+                  const relPath = dir === "." ? name : path.join(dir, name);
+                  const lines = readManifestLines(relPath);
+                  if (!lines) continue;
+                  const idx = lines.findIndex((l) => re.test(l));
+                  if (idx >= 0) return `${relPath}:${idx + 1}`;
+                }
+              }
+              return lockLine ? `${target}:${lockLine}` : target;
+            }
+
             let transitiveCveCount = 0;
-            for (const [gKeyStr, { key, items }] of vulnGroups.entries()) {
-              const [target, , pkg, installed, rel] = key;
+            for (const [gKeyStr, { key, items, lockLine }] of vulnGroups.entries()) {
+              const [target, eco, pkg, installed, rel] = key;
               const sevs = items.map((i) => i.sev);
               const topSev = sevs.reduce((best, cur) => {
                 const ib = SEV_ORDER.includes(best) ? SEV_ORDER.indexOf(best) : SEV_ORDER.length;
@@ -1506,15 +1603,13 @@ jobs:
                 .join(", ");
               const fixText = formatSafestUpgrade(gKeyStr, key);
               const cveList = items.map((i) => `    • ${i.cve} [${i.sev}] ${i.title}`).join("\n");
-              const line =
-                `- [${topSev}] ${pkg}@${installed} in ${target} — ${items.length} CVE(s) (${sevSummary})\n` +
-                `  Upgrade to: ${fixText}\n` +
-                `${cveList}`;
+              const header = `- [${topSev}] ${pkg}@${installed} in ${target} — ${items.length} CVE(s) (${sevSummary})\n`;
+              const body = `  Upgrade to: ${fixText}\n${cveList}`;
               if (TRANSITIVE_RELS.has(rel)) {
-                transitiveLines.push(line);
+                transitiveLines.push(header + body);
                 transitiveCveCount += items.length;
               } else {
-                directLines.push(line);
+                directLines.push(header + `  File: ${locateDependency(target, eco, pkg, lockLine)}\n` + body);
               }
             }
 
@@ -1596,8 +1691,10 @@ jobs:
           JOERN_RESULT: ${{ needs.joern.outputs.outcome || needs.joern.result }}
           TRIVY_RESULT: ${{ needs.trivy.result }}
           REPO_NAME: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ github.event.pull_request.number }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -1610,9 +1707,11 @@ jobs:
             const ts = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
             const runId = process.env.RUN_ID || "";
             const repo = process.env.REPO_NAME || "";
+            const serverUrl = process.env.SERVER_URL || "https://github.com";
             const runUrl = process.env.RUN_URL || "";
             const eventName = process.env.EVENT_NAME || "";
             const prNumber = process.env.PR_NUMBER || "";
+            const prFallbackUrl = process.env.PR_URL || "";
             const ghToken = process.env.GH_TOKEN || "";
             const tgToken = process.env.TELEGRAM_TOKEN || "";
             const tgChatId = process.env.TELEGRAM_CHAT_ID || "";
@@ -1642,6 +1741,8 @@ jobs:
             }
 
             const dTruffle = readReport("trufflehog-details.txt");
+            const dTruffleHistory = readReport("trufflehog-history-details.txt");
+            const truffleHistoryCount = dTruffleHistory ? dTruffleHistory.split(/\r?\n/).filter((l) => l.startsWith("- ")).length : 0;
             let dSemgrep = readReport("semgrep-details.txt");
             let dJoern = readReport("joern-details.txt");
             let dTrivy = readReport("trivy-details.txt");
@@ -1659,6 +1760,80 @@ jobs:
             dJoern = withFallback(dJoern, resJoern);
             dTrivy = withFallback(dTrivy, !dTrivySecret ? resTrivy : "success");
 
+            // ---- Severity breakdown per tool (parsed from each scanner's detail report) ----
+            const SEV_LEVELS = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
+            const EXEC_ERR_RE = /^-\s*(\[(EXECUTION|CONFIG|JOERN|SEMGREP) ERROR\]|Details unavailable)/;
+            // Semgrep uses ERROR/WARNING/INFO; map to the common scale used by the other tools
+            const SEMGREP_SEV = { ERROR: "HIGH", WARNING: "MEDIUM", INFO: "LOW" };
+
+            function newCounts() {
+              return Object.fromEntries(SEV_LEVELS.map((s) => [s, 0]));
+            }
+            function entryLines(content) {
+              return (content || "").split(/\r?\n/).filter((l) => l.startsWith("- ") && !EXEC_ERR_RE.test(l));
+            }
+            function fmtCounts(counts) {
+              return SEV_LEVELS.filter((s) => counts[s] > 0).map((s) => `${s} ${counts[s]}`).join(" · ");
+            }
+
+            const rawTruffle = readReport("trufflehog-details.txt");
+            const rawTrivy = readReport("trivy-details.txt");
+            const rawTrivyTransitive = readReport("trivy-transitive-details.txt");
+
+            // TruffleHog secrets carry no severity: report new secrets (verified) + old-history warnings
+            const truffleNew = entryLines(rawTruffle);
+            const truffleVerified = truffleNew.filter((l) => l.includes("(Verified)")).length;
+            const trivySecretCounts = newCounts();
+            for (const l of entryLines(dTrivySecret)) {
+              const m = /^- \[(\w+)\]/.exec(l);
+              if (m && m[1] in trivySecretCounts) trivySecretCounts[m[1]] += 1;
+            }
+            const secretParts = [];
+            if (truffleNew.length) secretParts.push(`${truffleNew.length} secret baru (${truffleVerified} verified)`);
+            if (fmtCounts(trivySecretCounts)) secretParts.push(`Trivy secret: ${fmtCounts(trivySecretCounts)}`);
+            if (truffleHistoryCount) secretParts.push(`⚠️ ${truffleHistoryCount} di history lama (tidak memblokir)`);
+
+            const semgrepCounts = newCounts();
+            for (const l of entryLines(dSemgrep)) {
+              const m = /^- \[(\w+)\]/.exec(l);
+              const sev = m && SEMGREP_SEV[m[1].toUpperCase()];
+              if (sev) semgrepCounts[sev] += 1;
+            }
+
+            const joernCounts = newCounts();
+            for (const l of entryLines(dJoern)) {
+              const m = /^- \[(CRITICAL|HIGH|MEDIUM|LOW) \|/.exec(l);
+              if (m) joernCounts[m[1]] += 1;
+            }
+
+            // Trivy: count CVEs per severity from "— N CVE(s) (2 CRITICAL, 1 HIGH)" headers
+            const trivyCounts = newCounts();
+            function addTrivyCves(content) {
+              const pkgs = entryLines(content);
+              for (const l of pkgs) {
+                const m = /CVE\(s\) \(([^)]*)\)\s*$/.exec(l);
+                if (!m) continue;
+                for (const part of m[1].split(",")) {
+                  const pm = /(\d+)\s+(\w+)/.exec(part.trim());
+                  if (pm && pm[2] in trivyCounts) trivyCounts[pm[2]] += Number(pm[1]);
+                }
+              }
+              return pkgs.length;
+            }
+            const trivyDirectPkgs = addTrivyCves(rawTrivy);
+            const trivyTransitivePkgs = addTrivyCves(rawTrivyTransitive);
+            const trivyParts = [];
+            if (fmtCounts(trivyCounts)) {
+              trivyParts.push(`${fmtCounts(trivyCounts)} (${trivyDirectPkgs} paket direct, ${trivyTransitivePkgs} transitive)`);
+            }
+
+            const toolSummary = {
+              truffle: secretParts.join("; "),
+              semgrep: fmtCounts(semgrepCounts),
+              joern: fmtCounts(joernCounts),
+              trivy: trivyParts.join("; "),
+            };
+
             const allOk = resTruffle === "success" && resSemgrep === "success" && resTrivy === "success";
             const headerGh = allOk ? "✅ **Security Gate Passed**" : "🚨 **Security Gate Alert — Merge Blocked**";
             const headerTg = allOk ? "✅ <b>Security Gate Passed</b>" : "🚨 <b>Security Gate Alert</b>";
@@ -1666,14 +1841,15 @@ jobs:
             const mdParts = [
               headerGh,
               "",
-              "| Check | Status |",
-              "| :--- | :--- |",
-              `| Secret Scan (TruffleHog) | ${fmtStatus(resTruffle)} |`,
-              `| Code Scan (Semgrep) | ${fmtStatus(resSemgrep)} |`,
-              `| Code Scan (Joern) | ${fmtStatus(resJoern)} |`,
-              `| Dependency Scan (Trivy) | ${fmtStatus(resTrivy)} |`,
+              "| Check | Status | Temuan |",
+              "| :--- | :--- | :--- |",
+              `| Secret Scan (TruffleHog) | ${fmtStatus(resTruffle)} | ${toolSummary.truffle || "-"} |`,
+              `| Code Scan (Semgrep) | ${fmtStatus(resSemgrep)} | ${toolSummary.semgrep || "-"} |`,
+              `| Code Scan (Joern) | ${fmtStatus(resJoern)} | ${toolSummary.joern || "-"} |`,
+              `| Dependency Scan (Trivy) | ${fmtStatus(resTrivy)} | ${toolSummary.trivy || "-"} |`,
             ];
             if (dSecret) mdParts.push("", "### 🔑 Secret Leak Details (TruffleHog / Trivy)", "```text", dSecret, "```");
+            if (dTruffleHistory) mdParts.push("", "### ⚠️ Secrets in Old Git History (warning, not blocking — rotate & purge)", "```text", dTruffleHistory, "```");
             if (dSemgrep) mdParts.push("", "### 🐛 Code Scan Details (Semgrep)", "```text", dSemgrep, "```");
             if (dJoern) mdParts.push("", "### 🧠 Code Scan Details (Joern)", "```text", dJoern, "```");
             if (dTrivy) mdParts.push("", "### 📦 Dependency Scan Details (Trivy)", "```text", dTrivy, "```");
@@ -1685,6 +1861,7 @@ jobs:
               fs.appendFileSync(stepSummary, summaryMd + "\n", "utf8");
             }
 
+            let prCommentUrl = "";
             if (eventName === "pull_request" && prNumber && ghToken) {
               try {
                 const resp = await fetch(`https://api.github.com/repos/${repo}/issues/${prNumber}/comments`, {
@@ -1699,6 +1876,12 @@ jobs:
                   signal: AbortSignal.timeout(15000),
                 });
                 if (resp.status === 201) {
+                  try {
+                    const commentData = await resp.json();
+                    prCommentUrl = commentData.html_url || "";
+                  } catch {
+                    // Fallback to PR URL
+                  }
                   console.log(`[${ts}] [run_id=${runId}] Summary comment posted to PR #${prNumber}.`);
                 }
               } catch (exc) {
@@ -1711,56 +1894,46 @@ jobs:
               process.exit(0);
             }
 
+            function isExecError(content) {
+              return (content || "").split(/\r?\n/).some((l) => EXEC_ERR_RE.test(l));
+            }
+
+            // Status line + severity breakdown line per tool
+            function fmtTgLine(label, result, content, summary) {
+              let status;
+              if (result === "success") status = "✅ Passed";
+              else if (isExecError(content) && !summary) status = "❌ Failed (execution error)";
+              else status = "❌ Failed";
+              const lines = [`• <b>${escapeHtml(label)}:</b> ${status}`];
+              if (summary) lines.push(`   ${escapeHtml(summary)}`);
+              return lines.join("\n");
+            }
+
+            const repoUrl = `${serverUrl}/${repo}`;
             const tgLines = [
               headerTg,
-              `<b>Repo:</b> <code>${escapeHtml(repo)}</code>`,
-              "",
-              `• <b>Secret Scan (TruffleHog):</b> ${escapeHtml(fmtStatus(resTruffle))}`,
-              `• <b>Code Scan (Semgrep):</b> ${escapeHtml(fmtStatus(resSemgrep))}`,
-              `• <b>Code Scan (Joern):</b> ${escapeHtml(fmtStatus(resJoern))}`,
-              `• <b>Dependency Scan (Trivy):</b> ${escapeHtml(fmtStatus(resTrivy))}`,
+              `<b>Repo:</b> <a href="${escapeHtml(repoUrl, true)}">${escapeHtml(repo)}</a>`,
             ];
-
-            function appendSection(title, content) {
-              if (!content) return;
-              tgLines.push("", title, `<pre>${escapeHtml(content)}</pre>`);
+            if (eventName === "pull_request" && prNumber) {
+              const targetPrLink = prCommentUrl || prFallbackUrl;
+              tgLines.push(`<b>PR:</b> <a href="${escapeHtml(targetPrLink, true)}">#${escapeHtml(prNumber)}</a>`);
             }
+            tgLines.push(
+              "",
+              fmtTgLine("Secret Scan (TruffleHog)", resTruffle, dSecret, toolSummary.truffle),
+              fmtTgLine("Dependency Scan (Trivy)", resTrivy, dTrivy, toolSummary.trivy),
+              fmtTgLine("Code Scan (Semgrep)", resSemgrep, dSemgrep, toolSummary.semgrep),
+              fmtTgLine("Code Scan (Joern)", resJoern, dJoern, toolSummary.joern),
+              ""
+            );
 
-            appendSection("🔑 <b>Secret Leak Details:</b>", dSecret);
-            appendSection("🐛 <b>Code Scan Details (Semgrep):</b>", dSemgrep);
-            appendSection("🧠 <b>Code Scan Details (Joern):</b>", dJoern);
-            appendSection("📦 <b>Dependency Scan Details (Trivy):</b>", dTrivy);
-
-            const footer = `\n\n🔗 <a href="${escapeHtml(runUrl, true)}">View Workflow Run Details</a>`;
-            tgLines.push(footer.replace(/^\n+/, ""));
-
-            const chunks = [];
-            let current = [];
-            let currentLen = 0;
-            let inPre = false;
-            const maxChunk = 3800;
-
-            for (const rawLine of tgLines.join("\n").split("\n")) {
-              const subLines = rawLine.length > 3500
-                ? Array.from({ length: Math.ceil(rawLine.length / 3500) }, (_, i) => rawLine.slice(i * 3500, (i + 1) * 3500))
-                : [rawLine];
-              for (const line of subLines) {
-                const addLen = line.length + 1;
-                if (current.length > 0 && currentLen + addLen > maxChunk) {
-                  if (inPre) current.push("</pre>");
-                  chunks.push(current.join("\n"));
-                  current = inPre ? ["<pre>"] : [];
-                  currentLen = inPre ? "<pre>\n".length : 0;
-                }
-                current.push(line);
-                currentLen += addLen;
-                const opens = (line.match(/<pre>/g) || []).length;
-                const closes = (line.match(/<\/pre>/g) || []).length;
-                if (opens > closes) inPre = true;
-                else if (closes > opens) inPre = false;
-              }
+            if (eventName === "pull_request" && (prCommentUrl || prFallbackUrl)) {
+              const detailUrl = prCommentUrl || prFallbackUrl;
+              tgLines.push(`💬 <a href="${escapeHtml(detailUrl, true)}">Lihat Detail Lengkap di Komentar PR</a>`);
             }
-            if (current.length > 0) chunks.push(current.join("\n"));
+            tgLines.push(`🔗 <a href="${escapeHtml(runUrl, true)}">View Workflow Run</a>`);
+
+            const chunks = [tgLines.join("\n")];
 
             for (let i = 0; i < chunks.length; i++) {
               const idx = i + 1;
