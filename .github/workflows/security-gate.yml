@@ -503,7 +503,7 @@ jobs:
 
       - name: Cache Joern CLI & QueryDB
         id: joern-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.joern-cache
           key: joern-${{ runner.os }}-${{ inputs.joern_version }}
@@ -528,6 +528,13 @@ jobs:
             cat .gate-reports/joern-install.log >&2
             exit 1
           fi
+
+      - name: Save Joern CLI & QueryDB Cache
+        if: steps.joern-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.joern-cache
+          key: joern-${{ runner.os }}-${{ inputs.joern_version }}
 
       - name: Restore Joern PATH
         shell: bash
