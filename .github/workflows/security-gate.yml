@@ -4,34 +4,59 @@ on:
   workflow_call:
     inputs:
       trufflehog_results:
-        description: "Jenis hasil TruffleHog yang menggagalkan gate (verified,unverified,unknown). Default hanya verified."
+        description: "TruffleHog finding types that fail the gate (verified,unverified,unknown). Defaults to verified only."
         type: string
         required: false
         default: "verified"
       semgrep_config:
-        description: "Daftar ruleset/path Semgrep dipisahkan spasi (contoh: 'p/default p/security-audit p/owasp-top-ten')"
+        description: "Space-separated list of Semgrep rulesets/paths (e.g. 'p/default p/security-audit p/owasp-top-ten')"
         type: string
         required: false
         default: "p/default p/security-audit p/owasp-top-ten"
       semgrep_fail_severities:
-        description: "Severity Semgrep yang menggagalkan pipeline, dipisahkan koma (contoh: 'ERROR' atau 'ERROR,WARNING')"
+        description: "Comma-separated Semgrep severities that fail the pipeline (e.g. 'ERROR' or 'ERROR,WARNING')"
         type: string
         required: false
         default: "ERROR"
       semgrep_exclude:
-        description: "Pola path tambahan yang di-exclude Semgrep, dipisahkan koma (contoh: 'tests/,*.mock.ts')"
+        description: "Additional comma-separated path patterns excluded from Semgrep (e.g. 'tests/,*.mock.ts')"
         type: string
         required: false
         default: ""
+      use_hub_semgrep_rules:
+        description: "Enable built-in custom Semgrep rules from secret-hub-private when the caller repo has no .semgrep.yml"
+        type: boolean
+        required: false
+        default: true
+      joern_min_score:
+        description: "Minimum Joern finding score (0.0-10.0) that fails the pipeline. Defaults to 5.0."
+        type: string
+        required: false
+        default: "5.0"
+      joern_tags:
+        description: "Comma-separated Joern query tags to execute (empty = default built-in Joern querydb)."
+        type: string
+        required: false
+        default: ""
+      joern_exclude:
+        description: "Additional comma-separated path patterns excluded from Joern (e.g. 'tests/,*.mock.ts')"
+        type: string
+        required: false
+        default: ""
+      use_hub_joern_rules:
+        description: "Enable built-in CPG taint dataflow analysis from secret-hub-private when the caller repo has no .joern.sc"
+        type: boolean
+        required: false
+        default: true
     secrets:
       TELEGRAM_TOKEN:
-        description: "Token Telegram Bot (opsional)"
+        description: "Telegram Bot Token (optional)"
         required: false
       TELEGRAM_CHAT_ID:
-        description: "Chat ID tujuan notifikasi Telegram (opsional)"
+        description: "Target Telegram Chat ID for notifications (optional)"
         required: false
 
-# Default permission minimal untuk seluruh scanner
+# Minimal default permissions across all scanner jobs
 permissions:
   contents: read
 
@@ -45,7 +70,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          # Fetch seluruh riwayat commit agar TruffleHog dapat memindai diff dengan lengkap
+          # Fetch full commit history so TruffleHog can accurately scan commit diffs
           fetch-depth: 0
 
       - name: Run TruffleHog Secret Scan
@@ -61,8 +86,8 @@ jobs:
           set -euo pipefail
           mkdir -p .gate-reports
 
-          # Batasi scan ke commit milik PR/push ini saja, agar secret di branch lain
-          # (mis. branch uji) tidak ikut menggagalkan PR yang tidak terkait.
+          # Scope scanning to the commits in this PR/push only, preventing secrets on unrelated
+          # branches (e.g. test branches) from failing unrelated PRs.
           RANGE_ARGS=()
           if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
             RANGE_ARGS=(--since-commit "${PR_BASE_SHA}" --branch "${PR_HEAD_SHA}")
@@ -88,7 +113,6 @@ jobs:
           python3 - <<'PY'
           import json
           import os
-          import sys
 
           path = ".gate-reports/trufflehog.jsonl"
           findings = []
@@ -155,7 +179,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Jalan langsung di runner (bukan container Alpine) agar bash & upload-artifact pasti tersedia
+      # Run directly on the runner (instead of an Alpine container) so bash & upload-artifact are always available
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -167,7 +191,7 @@ jobs:
           set -euo pipefail
           mkdir -p .gate-reports
           if ! python -m pip install --disable-pip-version-check -q "semgrep==1.187.0" 2> .gate-reports/semgrep-install.log; then
-            echo "- [EXECUTION ERROR] Gagal install Semgrep: $(tail -c 800 .gate-reports/semgrep-install.log)" > .gate-reports/semgrep-details.txt
+            echo "- [EXECUTION ERROR] Failed to install Semgrep: $(tail -c 800 .gate-reports/semgrep-install.log)" > .gate-reports/semgrep-details.txt
             cat .gate-reports/semgrep-install.log >&2
             exit 1
           fi
@@ -178,30 +202,115 @@ jobs:
           SEMGREP_CONFIG: ${{ inputs.semgrep_config }}
           SEMGREP_FAIL_SEVERITIES: ${{ inputs.semgrep_fail_severities }}
           SEMGREP_EXCLUDE: ${{ inputs.semgrep_exclude }}
+          USE_HUB_RULES: ${{ inputs.use_hub_semgrep_rules }}
         run: |
           set -euo pipefail
           mkdir -p .gate-reports
-          # Pastikan selalu ada detail walau step gagal sebelum evaluasi hasil
-          trap 'rc=$?; if [ $rc -ne 0 ] && [ ! -s .gate-reports/semgrep-details.txt ]; then echo "- [EXECUTION ERROR] Step Semgrep gagal (exit $rc) sebelum hasil dievaluasi. Cek log run." > .gate-reports/semgrep-details.txt; fi' EXIT
+          # Ensure error details are always recorded even if the step fails before result evaluation
+          trap 'rc=$?; if [ $rc -ne 0 ] && [ ! -s .gate-reports/semgrep-details.txt ]; then echo "- [EXECUTION ERROR] Semgrep step failed (exit $rc) before evaluating results. Check workflow run logs." > .gate-reports/semgrep-details.txt; fi' EXIT
 
-          # Susun argumen --config dari input (aman via array, tanpa eval)
+          # Build --config arguments safely via array (without eval)
           CONFIG_ARGS=()
           for cfg in ${SEMGREP_CONFIG}; do
             CONFIG_ARGS+=("--config" "${cfg}")
           done
 
-          # Otomatis muat custom rules lokal milik repo pemanggil jika tersedia
+          # Automatically load local custom rules from the caller repo if present,
+          # or fall back to baseline custom rules from secret-hub-private without modifying the caller repo.
           if [ -f ".semgrep.yml" ]; then
             CONFIG_ARGS+=("--config" ".semgrep.yml")
           elif [ -f ".semgrep.yaml" ]; then
             CONFIG_ARGS+=("--config" ".semgrep.yaml")
+          elif [ "${USE_HUB_RULES}" = "true" ]; then
+            cat <<'YAML' > .gate-reports/hub-semgrep.yml
+          rules:
+            - id: custom.js.no-eval-or-function
+              languages: [javascript, typescript]
+              severity: ERROR
+              message: "Avoid eval() or new Function() due to Code Injection / RCE risks."
+              pattern-either:
+                - pattern: eval(...)
+                - pattern: new Function(...)
+            - id: custom.js.no-innerhtml-xss
+              languages: [javascript, typescript]
+              severity: ERROR
+              message: "Do not assign directly to innerHTML/outerHTML or use dangerouslySetInnerHTML without sanitization (XSS risk)."
+              pattern-either:
+                - pattern: $EL.innerHTML = $VAL
+                - pattern: $EL.outerHTML = $VAL
+                - pattern: <$EL dangerouslySetInnerHTML={$VAL} />
+                - pattern: "{ dangerouslySetInnerHTML: $VAL }"
+            - id: custom.js.sql-string-concat
+              languages: [javascript, typescript]
+              severity: ERROR
+              message: "Potential SQL Injection: use parameterized queries / prepared statements instead of string concatenation."
+              pattern-either:
+                - pattern: $DB.query(`...${$VAR}...`, ...)
+                - pattern: $DB.execute(`...${$VAR}...`, ...)
+                - pattern: $DB.query($STR + $VAR, ...)
+                - pattern: $DB.execute($STR + $VAR, ...)
+            - id: custom.js.tls-reject-unauthorized-false
+              languages: [javascript, typescript]
+              severity: ERROR
+              message: "Do not disable TLS certificate verification (rejectUnauthorized: false) due to MITM risks."
+              pattern: |
+                { rejectUnauthorized: false }
+            - id: custom.js.weak-crypto-hash
+              languages: [javascript, typescript]
+              severity: WARNING
+              message: "MD5/SHA1 hash algorithms are weak. Use SHA-256 or bcrypt/argon2 for credentials."
+              pattern-either:
+                - pattern: $CRYPTO.createHash("md5")
+                - pattern: $CRYPTO.createHash("sha1")
+            - id: custom.python.no-eval-exec
+              languages: [python]
+              severity: ERROR
+              message: "Avoid eval() and exec() due to arbitrary code execution risks."
+              pattern-either:
+                - pattern: eval(...)
+                - pattern: exec(...)
+            - id: custom.python.sql-string-formatting
+              languages: [python]
+              severity: ERROR
+              message: "Potential SQL Injection: use parameterized queries instead of f-strings or format() in SQL queries."
+              pattern-either:
+                - pattern: $CURSOR.execute(f"...", ...)
+                - pattern: $CURSOR.execute($SQL % $ARGS, ...)
+                - pattern: $CURSOR.execute($SQL.format(...), ...)
+                - pattern: $CURSOR.execute($SQL + $ARGS, ...)
+            - id: custom.python.subprocess-shell-true
+              languages: [python]
+              severity: ERROR
+              message: "Avoid shell=True in subprocess calls due to OS Command Injection risks."
+              pattern-either:
+                - pattern: subprocess.run(..., shell=True, ...)
+                - pattern: subprocess.Popen(..., shell=True, ...)
+                - pattern: subprocess.call(..., shell=True, ...)
+            - id: custom.python.requests-verify-false
+              languages: [python]
+              severity: ERROR
+              message: "Do not disable SSL/TLS certificate verification (verify=False) in requests."
+              pattern-either:
+                - pattern: requests.get(..., verify=False, ...)
+                - pattern: requests.post(..., verify=False, ...)
+                - pattern: requests.put(..., verify=False, ...)
+                - pattern: requests.delete(..., verify=False, ...)
+            - id: custom.python.insecure-pickle
+              languages: [python]
+              severity: ERROR
+              message: "Deserializing untrusted data with pickle is unsafe (RCE risk)."
+              pattern-either:
+                - pattern: pickle.loads(...)
+                - pattern: pickle.load(...)
+          YAML
+            CONFIG_ARGS+=("--config" ".gate-reports/hub-semgrep.yml")
           fi
           if [ -d ".semgrep" ]; then
             CONFIG_ARGS+=("--config" ".semgrep")
           fi
 
-          # Susun argumen --exclude opsional (dipisahkan koma)
-          EXCLUDE_ARGS=()
+          # Build optional --exclude arguments (comma-separated) + exclude internal report directory
+          EXCLUDE_ARGS=("--exclude" ".gate-reports")
           if [ -n "${SEMGREP_EXCLUDE}" ]; then
             IFS=',' read -ra EXCLUDE_LIST <<< "${SEMGREP_EXCLUDE}"
             for pattern in "${EXCLUDE_LIST[@]}"; do
@@ -212,15 +321,13 @@ jobs:
             done
           fi
 
-          mkdir -p .gate-reports
-
-          # Jalankan Semgrep tanpa langsung keluar agar log error/temuan tetap bisa dilaporkan ke Telegram
+          # Run Semgrep without exiting immediately so errors/findings can still be reported to PR/Telegram
           set +e
           semgrep scan "${CONFIG_ARGS[@]}" "${EXCLUDE_ARGS[@]}" --json -o result.json 2> .gate-reports/semgrep.log
           SEMGREP_EXIT=$?
           set -e
 
-          # Gagalkan job jika terdapat temuan dengan severity sesuai SEMGREP_FAIL_SEVERITIES atau eksekusi error
+          # Fail the job if findings match SEMGREP_FAIL_SEVERITIES or an execution error occurred
           SEMGREP_EXIT="${SEMGREP_EXIT}" python3 - <<'PY'
           import json
           import os
@@ -244,19 +351,19 @@ jobs:
                   log_text = lf.read().strip()
 
           if not os.path.exists("result.json"):
-              err_msg = log_text[-1000:] if log_text else f"Semgrep exit code {semgrep_exit} tanpa output result.json."
-              print(f"[{ts}] [ERROR] Eksekusi Semgrep gagal: {err_msg}", file=sys.stderr)
+              err_msg = log_text[-1000:] if log_text else f"Semgrep exited with code {semgrep_exit} without generating result.json."
+              print(f"[{ts}] [ERROR] Semgrep execution failed: {err_msg}", file=sys.stderr)
               with open(".gate-reports/semgrep-details.txt", "w", encoding="utf-8") as out_fh:
-                  out_fh.write(f"- [EXECUTION ERROR] Semgrep gagal dijalankan (exit {semgrep_exit}):\n  {err_msg}")
+                  out_fh.write(f"- [EXECUTION ERROR] Failed to run Semgrep (exit {semgrep_exit}):\n  {err_msg}")
               sys.exit(1)
 
           try:
               with open("result.json", "r", encoding="utf-8") as fh:
                   data = json.load(fh)
           except Exception as exc:
-              print(f"[{ts}] [ERROR] Gagal membaca result.json: {exc}", file=sys.stderr)
+              print(f"[{ts}] [ERROR] Failed to read result.json: {exc}", file=sys.stderr)
               with open(".gate-reports/semgrep-details.txt", "w", encoding="utf-8") as out_fh:
-                  out_fh.write(f"- [EXECUTION ERROR] Gagal membaca result.json: {exc}")
+                  out_fh.write(f"- [EXECUTION ERROR] Failed to read result.json: {exc}")
               sys.exit(1)
 
           results = data.get("results", [])
@@ -266,16 +373,16 @@ jobs:
               if r.get("extra", {}).get("severity", "").upper() in fail_severities
           ]
 
-          print(f"[{ts}] Total temuan Semgrep: {len(results)} (Blocking {sorted(fail_severities)}: {len(blocking)})")
+          print(f"[{ts}] Total Semgrep findings: {len(results)} (Blocking {sorted(fail_severities)}: {len(blocking)})")
           def read_source_line(path, line_no):
-              # extra.lines berisi "requires login" tanpa akun Semgrep; baca langsung dari file
+              # extra.lines returns "requires login" without a Semgrep token; read directly from the source file
               try:
                   with open(path, "r", encoding="utf-8", errors="replace") as src:
                       for idx, text in enumerate(src, start=1):
                           if idx == line_no:
                               return text.strip()[:200]
               except (OSError, TypeError) as exc:
-                  print(f"[{ts}] [WARN] Gagal membaca {path}:{line_no}: {exc}", file=sys.stderr)
+                  print(f"[{ts}] [WARN] Failed to read {path}:{line_no}: {exc}", file=sys.stderr)
               return ""
 
           def first_sentence(text):
@@ -283,7 +390,7 @@ jobs:
               cut = text.find(". ")
               return text[: cut + 1] if cut != -1 else text
 
-          # Beberapa rule sering menandai baris yang sama -> gabungkan per file:baris
+          # Multiple rules often flag the same line -> group by file:line
           grouped = {}
           for item in blocking:
               path = item.get("path", "unknown")
@@ -305,7 +412,7 @@ jobs:
               detail_lines.append(
                   f"- [{g['sev']}] {path}:{line}\n"
                   f"  Code: {code_snippet or '-'}\n"
-                  f"  Alasan: {reason}\n"
+                  f"  Reason: {reason}\n"
                   f"  Rules: {rules}"
               )
 
@@ -320,11 +427,11 @@ jobs:
                   out_fh.write("\n".join(detail_lines))
 
           if blocking:
-              print(f"[{ts}] [GATE FAILED] Ditemukan {len(blocking)} temuan dengan severity {sorted(fail_severities)}.", file=sys.stderr)
+              print(f"[{ts}] [GATE FAILED] Found {len(blocking)} Semgrep finding(s) with severity {sorted(fail_severities)}.", file=sys.stderr)
               sys.exit(1)
 
           if semgrep_exit != 0:
-              print(f"[{ts}] [ERROR] Semgrep keluar dengan kode {semgrep_exit}.", file=sys.stderr)
+              print(f"[{ts}] [ERROR] Semgrep exited with code {semgrep_exit}.", file=sys.stderr)
               sys.exit(semgrep_exit)
           PY
 
@@ -337,6 +444,464 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+  joern:
+    name: Code Scan (Joern)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21 (Required by Joern)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Joern CLI & QueryDB
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .gate-reports "${HOME}/bin" "${RUNNER_TEMP}/joern"
+          if ! curl -fsSL --retry 3 "https://github.com/joernio/joern/releases/latest/download/joern-install.sh" -o /tmp/joern-install.sh 2> .gate-reports/joern-install.log; then
+            echo "- [EXECUTION ERROR] Failed to download Joern installer: $(tail -c 800 .gate-reports/joern-install.log)" > .gate-reports/joern-details.txt
+            cat .gate-reports/joern-install.log >&2
+            exit 1
+          fi
+          chmod +x /tmp/joern-install.sh
+          if ! bash /tmp/joern-install.sh --install-dir="${RUNNER_TEMP}/joern" --reinstall >> .gate-reports/joern-install.log 2>&1; then
+            echo "- [EXECUTION ERROR] Failed to install Joern CLI: $(tail -c 800 .gate-reports/joern-install.log)" > .gate-reports/joern-details.txt
+            cat .gate-reports/joern-install.log >&2
+            exit 1
+          fi
+          JOERN_SCAN_BIN="$(find "${RUNNER_TEMP}/joern" -type f -name "joern-scan" | head -n 1)"
+          if [ -z "${JOERN_SCAN_BIN}" ]; then
+            echo "- [EXECUTION ERROR] joern-scan binary not found after installation." > .gate-reports/joern-details.txt
+            cat .gate-reports/joern-install.log >&2
+            exit 1
+          fi
+          JOERN_BIN_DIR="$(dirname "${JOERN_SCAN_BIN}")"
+          chmod +x "${JOERN_BIN_DIR}/joern" "${JOERN_BIN_DIR}/joern-scan" || true
+          echo "${JOERN_BIN_DIR}" >> "${GITHUB_PATH}"
+
+      - name: Run Joern CPG & SAST Scan
+        shell: bash
+        env:
+          WORKSPACE_DIR: ${{ github.workspace }}
+          JOERN_MIN_SCORE: ${{ inputs.joern_min_score }}
+          JOERN_TAGS: ${{ inputs.joern_tags }}
+          JOERN_EXCLUDE: ${{ inputs.joern_exclude }}
+          USE_HUB_JOERN_RULES: ${{ inputs.use_hub_joern_rules }}
+        run: |
+          set -euo pipefail
+          mkdir -p .gate-reports /tmp/joern-stage /tmp/joern-workdir
+          trap 'rc=$?; if [ $rc -ne 0 ] && [ ! -s "${WORKSPACE_DIR}/.gate-reports/joern-details.txt" ]; then echo "- [EXECUTION ERROR] Joern step failed (exit $rc) before evaluating results. Check workflow run logs." > "${WORKSPACE_DIR}/.gate-reports/joern-details.txt"; fi' EXIT
+
+          # 1. Stage source files by language into /tmp/joern-stage/<lang> so multi-language repos
+          #    are fully scanned and dependency/build directories are cleanly excluded.
+          python3 - <<'PY'
+          import fnmatch
+          import json
+          import os
+          import shutil
+
+          workspace = os.environ["WORKSPACE_DIR"]
+          stage_root = "/tmp/joern-stage"
+
+          skip_dirs = {
+              ".git", ".github", ".gate-reports", "node_modules", "dist", "build",
+              "out", ".next", ".nuxt", "coverage", "vendor", ".venv", "venv",
+              "__pycache__", "__mocks__",
+          }
+          skip_globs = [
+              "*.min.js", "*.min.css", "package-lock.json", "yarn.lock",
+              "pnpm-lock.yaml", "**/*.test.js", "**/*.test.ts", "**/*.spec.js",
+              "**/*.spec.ts", "tests/fixtures/*",
+          ]
+          extra_raw = os.environ.get("JOERN_EXCLUDE", "")
+          for part in extra_raw.split(","):
+              p = part.strip()
+              if p:
+                  skip_globs.append(p)
+
+          for ignore_file in (".joernignore", ".semgrepignore"):
+              ig_path = os.path.join(workspace, ignore_file)
+              if os.path.exists(ig_path):
+                  with open(ig_path, "r", encoding="utf-8", errors="replace") as fh:
+                      for raw in fh:
+                          line = raw.strip()
+                          if line and not line.startswith("#"):
+                              skip_globs.append(line)
+
+          lang_exts = {
+              "javascript": {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"},
+              "python": {".py"},
+              "java": {".java"},
+              "go": {".go"},
+              "php": {".php"},
+              "c_cpp": {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"},
+              "kotlin": {".kt", ".kts"},
+              "csharp": {".cs"},
+              "ruby": {".rb"},
+          }
+
+          def is_excluded(rel_path: str) -> bool:
+              norm = rel_path.replace(os.sep, "/")
+              for pat in skip_globs:
+                  clean = pat.strip().rstrip("/")
+                  if not clean:
+                      continue
+                  if norm == clean or norm.startswith(clean + "/"):
+                      return True
+                  if fnmatch.fnmatch(norm, clean) or fnmatch.fnmatch(os.path.basename(norm), clean):
+                      return True
+              return False
+
+          staged_langs = set()
+          for root, dirs, files in os.walk(workspace):
+              rel_root = os.path.relpath(root, workspace)
+              if rel_root == ".":
+                  rel_root = ""
+              dirs[:] = [
+                  d for d in dirs
+                  if d not in skip_dirs and not is_excluded(os.path.join(rel_root, d) if rel_root else d)
+              ]
+              for fname in files:
+                  rel_file = os.path.join(rel_root, fname) if rel_root else fname
+                  if is_excluded(rel_file):
+                      continue
+                  ext = os.path.splitext(fname)[1].lower()
+                  for lang, exts in lang_exts.items():
+                      if ext in exts:
+                          dst = os.path.join(stage_root, lang, rel_file)
+                          os.makedirs(os.path.dirname(dst), exist_ok=True)
+                          shutil.copy2(os.path.join(root, fname), dst)
+                          staged_langs.add(lang)
+                          break
+
+          with open("/tmp/joern-stage/languages.json", "w", encoding="utf-8") as out_fh:
+              json.dump(sorted(staged_langs), out_fh)
+          PY
+
+          LANGS="$(python3 -c 'import json; print(" ".join(json.load(open("/tmp/joern-stage/languages.json"))))')"
+          if [ -z "${LANGS}" ]; then
+            echo "[INFO] No Joern-supported source files found; skipping scan."
+            exit 0
+          fi
+          echo "[INFO] Languages detected for Joern scan: ${LANGS}"
+
+          # 2. Prepare CPG taint analysis script (caller repo local .joern.sc or hub built-in)
+          TAINT_SCRIPT=""
+          if [ -f "${WORKSPACE_DIR}/.joern.sc" ]; then
+            TAINT_SCRIPT="${WORKSPACE_DIR}/.joern.sc"
+          elif [ "${USE_HUB_JOERN_RULES}" = "true" ]; then
+            TAINT_SCRIPT="${WORKSPACE_DIR}/.gate-reports/hub-joern.sc"
+            cat <<'SCALA' > "${TAINT_SCRIPT}"
+          @main def main(): Unit = {
+            val targetDir = sys.env.getOrElse("JOERN_CPG_TARGET", "").trim
+            if (targetDir.isEmpty) return
+
+            importCode(targetDir)
+            if (!project.appliedOverlays.contains("ossdataflow")) {
+              run.ossdataflow
+            }
+
+            val sources = cpg.call
+              .code(".*\\b(req|request)\\.(query|body|params|headers|cookies|args|form|values|GET|POST)\\b.*")
+              .l
+
+            if (sources.isEmpty) return
+
+            case class TaintRule(
+              id: String,
+              score: String,
+              title: String,
+              sinks: List[io.shiftleft.codepropertygraph.generated.nodes.Expression]
+            )
+
+            val rules = List(
+              TaintRule(
+                id = "custom.joern.taint.sql-injection",
+                score = "9.0",
+                title = "SQL Injection: untrusted user input flows into SQL query argument without parameterization.",
+                sinks = cpg.call.nameExact("query", "execute", "executemany", "executescript", "raw").argument(1).l
+              ),
+              TaintRule(
+                id = "custom.joern.taint.command-injection",
+                score = "9.5",
+                title = "OS Command Injection: untrusted user input flows into system command execution.",
+                sinks = cpg.call.nameExact("exec", "execSync", "spawn", "spawnSync", "execFile", "system", "popen").argument(1).l
+              ),
+              TaintRule(
+                id = "custom.joern.taint.code-injection",
+                score = "9.5",
+                title = "Code Injection: untrusted user input flows into dynamic code evaluation (eval/Function).",
+                sinks = cpg.call.nameExact("eval", "Function", "Script", "runInNewContext", "runInThisContext").argument(1).l
+              ),
+              TaintRule(
+                id = "custom.joern.taint.path-traversal",
+                score = "7.5",
+                title = "Path Traversal: untrusted user input flows directly into filesystem path operation.",
+                sinks = cpg.call
+                  .nameExact("readFile", "readFileSync", "writeFile", "writeFileSync", "unlink", "unlinkSync", "sendFile", "createReadStream", "createWriteStream")
+                  .argument(1)
+                  .l
+              ),
+              TaintRule(
+                id = "custom.joern.taint.ssrf",
+                score = "7.5",
+                title = "SSRF: untrusted user input flows into HTTP client URL argument.",
+                sinks = cpg.call
+                  .code(".*\\b(axios(\\.get|\\.post|\\.put|\\.delete|\\.request)?|fetch|urllib\\.request\\.urlopen|requests\\.(get|post|put|delete|request))\\s*\\(.*")
+                  .argument(1)
+                  .l
+              )
+            )
+
+            rules.foreach { rule =>
+              if (rule.sinks.nonEmpty) {
+                rule.sinks.reachableByFlows(sources).l.foreach { path =>
+                  val elems = path.elements
+                  if (elems.size >= 2) {
+                    val sinkNode = elems.last
+                    val file = sinkNode.location.filename
+                    val line = sinkNode.location.lineNumber.getOrElse(0)
+                    val func = sinkNode.location.methodShortName
+                    val flowTrace = elems
+                      .flatMap(n => n.location.lineNumber.map(ln => s"${n.location.filename}:$ln"))
+                      .distinct
+                      .mkString(" -> ")
+                    val cleanTitle = rule.title.replace("|", "/")
+                    println(s"JOERN_TAINT|${rule.score}|${rule.id}|$cleanTitle|$file|$line|$func|$flowTrace")
+                  }
+                }
+              }
+            }
+          }
+          SCALA
+          fi
+
+          # 3. Execute joern-scan (QueryDB) + CPG taint script per detected language
+          : > "${WORKSPACE_DIR}/.gate-reports/joern-raw.out"
+          : > "${WORKSPACE_DIR}/.gate-reports/joern.log"
+          TAG_ARGS=()
+          if [ -n "${JOERN_TAGS}" ]; then
+            TAG_ARGS=("--tags" "${JOERN_TAGS}")
+          fi
+
+          JOERN_SCAN_FAIL=0
+          pushd /tmp/joern-workdir >/dev/null
+          for lang in ${LANGS}; do
+            TARGET_DIR="/tmp/joern-stage/${lang}"
+            rm -rf /tmp/joern-workdir/workspace
+            echo "[INFO] Running joern-scan for language: ${lang}..."
+            set +e
+            joern-scan "${TARGET_DIR}" --overwrite "${TAG_ARGS[@]}" \
+              >> "${WORKSPACE_DIR}/.gate-reports/joern-raw.out" \
+              2>> "${WORKSPACE_DIR}/.gate-reports/joern.log"
+            RC=$?
+            set -e
+            if [ "${RC}" -ne 0 ]; then
+              echo "[ERROR] joern-scan failed for ${lang} with exit code ${RC}" >> "${WORKSPACE_DIR}/.gate-reports/joern.log"
+              JOERN_SCAN_FAIL="${RC}"
+            fi
+
+            if [ -n "${TAINT_SCRIPT}" ] && { [ "${lang}" = "javascript" ] || [ "${lang}" = "python" ] || [ -f "${WORKSPACE_DIR}/.joern.sc" ]; }; then
+              rm -rf /tmp/joern-workdir/workspace
+              echo "[INFO] Running Joern CPG taint dataflow analysis for language: ${lang}..."
+              set +e
+              JOERN_CPG_TARGET="${TARGET_DIR}" joern --script "${TAINT_SCRIPT}" \
+                >> "${WORKSPACE_DIR}/.gate-reports/joern-raw.out" \
+                2>> "${WORKSPACE_DIR}/.gate-reports/joern.log"
+              TAINT_RC=$?
+              set -e
+              if [ "${TAINT_RC}" -ne 0 ]; then
+                echo "[WARN] Joern CPG taint script for ${lang} exited with code ${TAINT_RC}" >> "${WORKSPACE_DIR}/.gate-reports/joern.log"
+              fi
+            fi
+          done
+          popd >/dev/null
+
+          # 4. Evaluate all Joern findings against JOERN_MIN_SCORE
+          JOERN_SCAN_FAIL="${JOERN_SCAN_FAIL}" python3 - <<'PY'
+          import os
+          import re
+          import sys
+          from datetime import datetime, timezone
+
+          ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          workspace = os.environ["WORKSPACE_DIR"]
+          scan_fail = int(os.environ.get("JOERN_SCAN_FAIL", "0"))
+          try:
+              min_score = float(os.environ.get("JOERN_MIN_SCORE", "5.0") or "5.0")
+          except ValueError:
+              min_score = 5.0
+
+          raw_path = os.path.join(workspace, ".gate-reports", "joern-raw.out")
+          log_path = os.path.join(workspace, ".gate-reports", "joern.log")
+          details_path = os.path.join(workspace, ".gate-reports", "joern-details.txt")
+
+          raw_text = ""
+          if os.path.exists(raw_path):
+              with open(raw_path, "r", encoding="utf-8", errors="replace") as fh:
+                  raw_text = fh.read()
+          log_text = ""
+          if os.path.exists(log_path):
+              with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                  log_text = fh.read().strip()
+
+          def clean_rel_path(p: str) -> str:
+              p = p.strip()
+              p = re.sub(r"^/tmp/joern-stage/[^/]+/", "", p)
+              if p.startswith(workspace + "/"):
+                  p = p[len(workspace) + 1 :]
+              return p.lstrip("./") or "unknown"
+
+          def clean_flow(flow_str: str) -> str:
+              parts = [s.strip() for s in flow_str.split("->") if s.strip()]
+              cleaned = []
+              for part in parts:
+                  if ":" in part:
+                      fp, ln = part.rsplit(":", 1)
+                      cleaned.append(f"{clean_rel_path(fp)}:{ln}")
+                  else:
+                      cleaned.append(clean_rel_path(part))
+              return " -> ".join(dict.fromkeys(cleaned))
+
+          def score_to_sev(score: float) -> str:
+              if score >= 8.0:
+                  return "CRITICAL"
+              if score >= 7.0:
+                  return "HIGH"
+              if score >= 4.0:
+                  return "MEDIUM"
+              return "LOW"
+
+          def read_source_line(rel_path: str, line_no: int) -> str:
+              full_path = os.path.join(workspace, rel_path)
+              try:
+                  with open(full_path, "r", encoding="utf-8", errors="replace") as src:
+                      for idx, text in enumerate(src, start=1):
+                          if idx == line_no:
+                              return text.strip()[:200]
+              except OSError:
+                  pass
+              return ""
+
+          # Format 1 (joern-scan): Result: 8.0 : Rule Title : /tmp/joern-stage/lang/path.js:42:funcName
+          re_scan_abs = re.compile(
+              r"^Result:\s*([0-9]+(?:\.[0-9]+)?)\s*:\s*(.*?)\s*:\s*(/tmp/joern-stage/[^:]+/.*?):(\d+):(.*)$"
+          )
+          re_scan_rel = re.compile(
+              r"^Result:\s*([0-9]+(?:\.[0-9]+)?)\s*:\s*(.*?)\s*:\s*([^:]+):(\d+):(.*)$"
+          )
+
+          findings = []
+          for raw_line in raw_text.splitlines():
+              line = raw_line.strip()
+              if not line:
+                  continue
+              if line.startswith("JOERN_TAINT|"):
+                  cols = line.split("|", 7)
+                  if len(cols) == 8:
+                      _, sc_s, rule_id, title, fp, ln_s, func, flow = cols
+                      try:
+                          score = float(sc_s)
+                          ln = int(ln_s)
+                      except ValueError:
+                          continue
+                      findings.append({
+                          "score": score,
+                          "rule": rule_id.rsplit(".", 1)[-1],
+                          "title": title.strip(),
+                          "path": clean_rel_path(fp),
+                          "line": ln,
+                          "func": func.strip() or "-",
+                          "flow": clean_flow(flow),
+                      })
+                  continue
+
+              m = re_scan_abs.match(line) or re_scan_rel.match(line)
+              if m:
+                  sc_s, title, fp, ln_s, func = m.groups()
+                  try:
+                      score = float(sc_s)
+                      ln = int(ln_s)
+                  except ValueError:
+                      continue
+                  findings.append({
+                      "score": score,
+                      "rule": "querydb",
+                      "title": title.strip(),
+                      "path": clean_rel_path(fp),
+                      "line": ln,
+                      "func": func.strip() or "-",
+                      "flow": "",
+                  })
+
+          blocking = [f for f in findings if f["score"] >= min_score]
+          print(f"[{ts}] Total Joern findings: {len(findings)} (Blocking score>={min_score}: {len(blocking)})")
+
+          grouped = {}
+          for item in blocking:
+              sev = score_to_sev(item["score"])
+              print(f"  - [{sev} | {item['score']:.1f}] {item['path']}:{item['line']} ({item['rule']}) {item['title']}")
+              key = (item["path"], item["line"])
+              g = grouped.setdefault(
+                  key,
+                  {"score": item["score"], "func": item["func"], "rules": [], "titles": [], "flows": []},
+              )
+              if item["score"] > g["score"]:
+                  g["score"] = item["score"]
+              g["rules"].append(item["rule"])
+              if item["title"]:
+                  g["titles"].append(item["title"])
+              if item["flow"]:
+                  g["flows"].append(item["flow"])
+
+          detail_lines = []
+          for (path, line_no), g in sorted(grouped.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+              sev = score_to_sev(g["score"])
+              snippet = read_source_line(path, line_no) if line_no > 0 else ""
+              reason = "; ".join(dict.fromkeys(g["titles"])) or "Potential vulnerability detected by Joern CPG"
+              rules = ", ".join(dict.fromkeys(g["rules"]))
+              entry = [
+                  f"- [{sev} | Score {g['score']:.1f}] {path}:{line_no} (fn: {g['func']})",
+                  f"  Code: {snippet or '-'}",
+                  f"  Reason: {reason}",
+                  f"  Rules: {rules}",
+              ]
+              if g["flows"]:
+                  entry.append(f"  Flow: {g['flows'][0]}")
+              detail_lines.append("\n".join(entry))
+
+          if not detail_lines and scan_fail != 0:
+              err_msg = log_text[-900:] if log_text else f"joern-scan exited with code {scan_fail}."
+              detail_lines.append(f"- [JOERN ERROR] joern-scan execution failed (exit {scan_fail}):\n  {err_msg}")
+
+          if detail_lines:
+              with open(details_path, "w", encoding="utf-8") as out_fh:
+                  out_fh.write("\n".join(detail_lines))
+
+          if blocking:
+              print(f"[{ts}] [GATE FAILED] Found {len(blocking)} Joern finding(s) with score >= {min_score}.", file=sys.stderr)
+              sys.exit(1)
+
+          if scan_fail != 0:
+              print(f"[{ts}] [ERROR] joern-scan failed with code {scan_fail}.", file=sys.stderr)
+              sys.exit(scan_fail)
+          PY
+
+      - name: Upload Joern Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: joern-report
+          path: .gate-reports/joern-details.txt
+          if-no-files-found: ignore
+          retention-days: 1
+
   trivy:
     name: Dependency Scan (Trivy)
     runs-on: ubuntu-latest
@@ -346,11 +911,61 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare Report Directory
-        run: mkdir -p .gate-reports
+      - name: Prepare Report Directory & Ephemeral Lockfile (if missing)
+        run: |
+          set -euo pipefail
+          mkdir -p .gate-reports
+          # Trivy fs requires a lockfile for Node.js. If the repo only has package.json
+          # without a lockfile, generate an ephemeral lockfile on the runner (without altering the repo).
+          if [ -f "package.json" ] && [ ! -f "package-lock.json" ] && [ ! -f "yarn.lock" ] && [ ! -f "pnpm-lock.yaml" ]; then
+            echo "[INFO] package.json found without a lockfile; generating ephemeral lockfile for Trivy scan..."
+            if ! npm install --package-lock-only --ignore-scripts --legacy-peer-deps --no-audit --no-fund >/dev/null 2>&1; then
+              echo "[WARN] npm --package-lock-only failed (e.g. unavailable registry version); building minimal lockfile from package.json..."
+              python3 - <<'PY'
+          import json
+          import re
+          import sys
+
+          try:
+              with open("package.json", "r", encoding="utf-8") as fh:
+                  pkg = json.load(fh)
+          except Exception as exc:
+              print(f"[WARN] Failed to read package.json: {exc}", file=sys.stderr)
+              sys.exit(0)
+
+          semver_re = re.compile(r"^[~^>=<v\s]*(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$")
+          packages = {
+              "": {
+                  "name": pkg.get("name", "app"),
+                  "version": pkg.get("version", "0.0.0"),
+                  "dependencies": pkg.get("dependencies", {}),
+                  "devDependencies": pkg.get("devDependencies", {}),
+              }
+          }
+          for section in ("dependencies", "devDependencies"):
+              for name, spec in (pkg.get(section) or {}).items():
+                  if not isinstance(spec, str):
+                      continue
+                  m = semver_re.match(spec.strip())
+                  if m:
+                      packages[f"node_modules/{name}"] = {"version": m.group(1)}
+
+          lock_data = {
+              "name": pkg.get("name", "app"),
+              "version": pkg.get("version", "0.0.0"),
+              "lockfileVersion": 3,
+              "requires": True,
+              "packages": packages,
+          }
+          with open("package-lock.json", "w", encoding="utf-8") as out_fh:
+              json.dump(lock_data, out_fh, indent=2)
+          print(f"[INFO] Ephemeral lockfile generated ({len(packages) - 1} packages mapped).")
+          PY
+            fi
+          fi
 
       - name: Run Trivy Vulnerability and Secret Scan
-        # Pin ke commit SHA (v0.36.0) — tag trivy-action pernah di-force-push saat insiden supply-chain
+        # Pin to commit SHA (v0.36.0) — trivy-action tags were previously force-pushed during a supply-chain incident
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
           scan-type: fs
@@ -359,20 +974,30 @@ jobs:
           format: json
           output: .gate-reports/trivy-results.json
           exit-code: "0"
+          # Include full package list + Relationship field (direct/indirect) so notifications
+          # can display direct dependencies concisely
+          list-all-pkgs: "true"
 
       - name: Evaluate Trivy Results
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import concurrent.futures
           import json
           import os
+          import re
+          import shutil
+          import subprocess
           import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
           from datetime import datetime, timezone
 
           ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           report_path = ".gate-reports/trivy-results.json"
           if not os.path.exists(report_path):
-              print(f"[{ts}] [ERROR] File {report_path} tidak ditemukan.", file=sys.stderr)
+              print(f"[{ts}] [ERROR] File {report_path} not found.", file=sys.stderr)
               sys.exit(1)
 
           with open(report_path, "r", encoding="utf-8") as fh:
@@ -386,27 +1011,65 @@ jobs:
                   return s[:2] + "****"
               return s[:4] + "****" + s[-4:]
 
-          vuln_lines = []
+          SEV_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"]
+          STABLE_SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+)$")
+          STABLE_PYPI_RE = re.compile(r"^(\d+(?:\.\d+){1,3})$")
+
+          def ver_key(v: str):
+              # "1.16.0" -> (1, 16, 0); non-numeric parts ignored
+              return tuple(int(x) for x in re.findall(r"\d+", v)) or (0,)
+
+          def detect_ecosystem(res_type: str, target: str) -> str:
+              rt = (res_type or "").lower()
+              tg = (target or "").lower()
+              if rt in {"npm", "yarn", "pnpm"} or any(tg.endswith(x) for x in ("package-lock.json", "yarn.lock", "pnpm-lock.yaml")):
+                  return "npm"
+              if rt in {"pip", "pipenv", "poetry", "uv"} or any(tg.endswith(x) for x in ("requirements.txt", "pipfile.lock", "poetry.lock", "uv.lock")):
+                  return "pypi"
+              if rt == "gomod" or tg.endswith("go.mod") or tg.endswith("go.sum"):
+                  return "gomod"
+              if rt == "composer" or tg.endswith("composer.lock"):
+                  return "composer"
+              return ""
+
+          def short_title(raw: str) -> str:
+              t = " ".join((raw or "Vulnerability detected").splitlines()).strip()
+              # Strip repeated package prefixes often emitted by Trivy ("axios: Axios: ...")
+              t = re.sub(r"^(?:[\w@./-]+:\s*)+", "", t) or t
+              return t[:87] + "..." if len(t) > 90 else t
+
+          # Trivy Relationship: root/workspace/direct = installed directly by the project,
+          # indirect = transitive. Empty/unknown is treated as direct (fail-safe so findings
+          # are never silently hidden from notifications).
+          TRANSITIVE_RELS = {"indirect"}
+
+          direct_lines = []
+          transitive_lines = []
           secret_lines = []
           total_findings = 0
+          # Group CVEs by package so each package produces a single concise entry
+          vuln_groups = {}
           for result in data.get("Results", []):
               target = result.get("Target", "unknown")
+              eco = detect_ecosystem(result.get("Type", ""), target)
+              relationships = {
+                  p.get("ID"): (p.get("Relationship") or "").lower()
+                  for p in result.get("Packages", []) or []
+                  if p.get("ID")
+              }
               for vuln in result.get("Vulnerabilities", []) or []:
                   total_findings += 1
                   sev = vuln.get("Severity", "UNKNOWN")
                   cve = vuln.get("VulnerabilityID", "UNKNOWN")
                   pkg = vuln.get("PkgName", "unknown")
                   installed = vuln.get("InstalledVersion", "?")
-                  fixed = vuln.get("FixedVersion") or "Belum ada fix"
-                  title = vuln.get("Title") or vuln.get("Description") or "Kerentanan terdeteksi"
-                  title = " ".join(title.splitlines()).strip()
-                  if len(title) > 130:
-                      title = title[:127] + "..."
-                  vuln_lines.append(
-                      f"- [{sev}] {pkg}@{installed} ({cve}) di {target}\n"
-                      f"  Fix: {fixed} | Alasan: {title}"
+                  fixed = vuln.get("FixedVersion") or ""
+                  title = short_title(vuln.get("Title") or vuln.get("Description"))
+                  rel = relationships.get(vuln.get("PkgID") or f"{pkg}@{installed}", "")
+                  vuln_groups.setdefault((target, eco, pkg, installed, rel), []).append(
+                      {"sev": sev, "cve": cve, "fixed": fixed, "title": title}
                   )
-                  print(f"[TRIVY-VULN] [{sev}] {pkg}@{installed} ({cve}) di {target} | Fix: {fixed}")
+                  print(f"[TRIVY-VULN] [{sev}] {pkg}@{installed} ({cve}) in {target} [{rel or 'unknown'}] | Fix: {fixed or '-'}")
 
               for sec in result.get("Secrets", []) or []:
                   total_findings += 1
@@ -414,24 +1077,346 @@ jobs:
                   rule_id = sec.get("RuleID", "secret")
                   line_no = sec.get("StartLine", "?")
                   masked = mask_secret(sec.get("Match", ""))
-                  title = sec.get("Title", "Secret terdeteksi")
+                  title = sec.get("Title", "Secret detected")
                   secret_lines.append(
                       f"- [{sev}] Secret {target}:{line_no} ({rule_id})\n"
-                      f"  Value: {masked} | Alasan: {title}"
+                      f"  Value: {masked} | Reason: {title}"
                   )
                   print(f"[TRIVY-SECRET] [{sev}] {target}:{line_no} ({rule_id}) | Value: {masked}")
 
-          if vuln_lines:
+          # Compute valid minimum FixedVersion per major line that resolves ALL fixable CVEs of a package
+          def compute_valid_major_fixes(items):
+              fixable_cves = []
+              unfixed = 0
+              all_majors = set()
+              for i in items:
+                  versions = [v.strip().lstrip("v") for v in i["fixed"].split(",") if v.strip()]
+                  if not versions:
+                      unfixed += 1
+                      continue
+                  by_major = {}
+                  for v in versions:
+                      m = ver_key(v)[0]
+                      all_majors.add(m)
+                      if m not in by_major or ver_key(v) > ver_key(by_major[m]):
+                          by_major[m] = v
+                  fixable_cves.append(by_major)
+
+              valid_min_per_major = {}
+              for m in sorted(all_majors):
+                  req_ver = None
+                  covered_all = True
+                  for cve_map in fixable_cves:
+                      if m in cve_map:
+                          v = cve_map[m]
+                          if req_ver is None or ver_key(v) > ver_key(req_ver):
+                              req_ver = v
+                      elif m > max(cve_map.keys()):
+                          continue
+                      else:
+                          covered_all = False
+                          break
+                  if covered_all and req_ver is not None:
+                      valid_min_per_major[m] = req_ver
+              return valid_min_per_major, unfixed
+
+          # Fetch stable versions from official package registries in parallel (no N+1 sequential wait)
+          def fetch_registry_versions(eco_pkg):
+              eco, pkg = eco_pkg
+              stable = []
+              dist_latest = ""
+              try:
+                  if eco == "npm":
+                      encoded = urllib.parse.quote(pkg, safe="@")
+                      req = urllib.request.Request(
+                          f"https://registry.npmjs.org/{encoded}",
+                          headers={"Accept": "application/vnd.npm.install-v1+json", "User-Agent": "security-gate"},
+                      )
+                      with urllib.request.urlopen(req, timeout=6) as resp:
+                          meta = json.loads(resp.read().decode("utf-8", errors="replace"))
+                      raw_latest = (meta.get("dist-tags") or {}).get("latest", "")
+                      if STABLE_SEMVER_RE.match(raw_latest):
+                          dist_latest = raw_latest.lstrip("v")
+                      for v, vinfo in (meta.get("versions") or {}).items():
+                          m = STABLE_SEMVER_RE.match(v)
+                          if m and not (isinstance(vinfo, dict) and vinfo.get("deprecated")):
+                              stable.append(m.group(1))
+                  elif eco == "pypi":
+                      encoded = urllib.parse.quote(pkg)
+                      req = urllib.request.Request(
+                          f"https://pypi.org/pypi/{encoded}/json",
+                          headers={"Accept": "application/json", "User-Agent": "security-gate"},
+                      )
+                      with urllib.request.urlopen(req, timeout=6) as resp:
+                          meta = json.loads(resp.read().decode("utf-8", errors="replace"))
+                      raw_latest = ((meta.get("info") or {}).get("version") or "").strip()
+                      if STABLE_PYPI_RE.match(raw_latest):
+                          dist_latest = raw_latest
+                      for v, files in (meta.get("releases") or {}).items():
+                          if not STABLE_PYPI_RE.match(v):
+                              continue
+                          if files and all(isinstance(f, dict) and f.get("yanked") for f in files):
+                              continue
+                          stable.append(v)
+                  elif eco == "gomod":
+                      req = urllib.request.Request(
+                          f"https://proxy.golang.org/{pkg}/@v/list",
+                          headers={"User-Agent": "security-gate"},
+                      )
+                      with urllib.request.urlopen(req, timeout=6) as resp:
+                          lines = resp.read().decode("utf-8", errors="replace").splitlines()
+                      for raw_v in lines:
+                          m = STABLE_SEMVER_RE.match(raw_v.strip())
+                          if m:
+                              stable.append(f"v{m.group(1)}" if raw_v.strip().startswith("v") else m.group(1))
+                      if stable:
+                          dist_latest = max(stable, key=ver_key)
+                  elif eco == "composer":
+                      req = urllib.request.Request(
+                          f"https://repo.packagist.org/p2/{pkg}.json",
+                          headers={"Accept": "application/json", "User-Agent": "security-gate"},
+                      )
+                      with urllib.request.urlopen(req, timeout=6) as resp:
+                          meta = json.loads(resp.read().decode("utf-8", errors="replace"))
+                      for entry in (meta.get("packages") or {}).get(pkg, []) or []:
+                          v = (entry.get("version") or "").strip()
+                          m = STABLE_SEMVER_RE.match(v)
+                          if m and not entry.get("abandoned"):
+                              stable.append(m.group(1))
+                      if stable:
+                          dist_latest = max(stable, key=ver_key)
+              except Exception as exc:
+                  print(f"[{ts}] [WARN] Registry lookup skipped for {eco}:{pkg}: {exc}", file=sys.stderr)
+              stable = sorted(set(stable), key=ver_key)
+              return eco_pkg, (dist_latest, stable)
+
+          unique_eco_pkgs = sorted({(eco, pkg) for (_, eco, pkg, _, _) in vuln_groups if eco and pkg != "unknown"})
+          registry_map = {}
+          if unique_eco_pkgs:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                  for key, val in pool.map(fetch_registry_versions, unique_eco_pkgs):
+                      registry_map[key] = val
+
+          # Build candidate versions per (eco, pkg, installed) so Trivy can verify which ones are 100% CVE-free
+          group_candidates = {}
+          verify_by_eco = {"npm": {}, "pypi": {}, "composer": {}}
+          for g_key, items in vuln_groups.items():
+              _, eco, pkg, installed, _ = g_key
+              valid_min_map, unfixed = compute_valid_major_fixes(items)
+              dist_latest, stable_list = registry_map.get((eco, pkg), ("", []))
+              inst_key = ver_key(installed)
+              inst_major = inst_key[0]
+
+              cands = []
+              if dist_latest and ver_key(dist_latest) > inst_key:
+                  cands.append(dist_latest)
+              if stable_list:
+                  highest_overall = stable_list[-1]
+                  if ver_key(highest_overall) > inst_key:
+                      cands.append(highest_overall)
+                  # Latest version of each major line >= installed_major (top 4 majors + installed_major)
+                  latest_by_major = {}
+                  for v in stable_list:
+                      vk = ver_key(v)
+                      if vk > inst_key:
+                          latest_by_major[vk[0]] = v
+                  target_majors = sorted(m for m in latest_by_major if m >= inst_major)
+                  chosen_majors = set(target_majors[-4:])
+                  if inst_major in latest_by_major:
+                      chosen_majors.add(inst_major)
+                  for m in sorted(chosen_majors, reverse=True):
+                      cands.append(latest_by_major[m])
+
+              for m in sorted(valid_min_map, reverse=True):
+                  v = valid_min_map[m]
+                  if ver_key(v) > inst_key:
+                      cands.append(v)
+
+              dedup_cands = list(dict.fromkeys(cands))
+              group_candidates[g_key] = (dedup_cands, dist_latest, valid_min_map, unfixed)
+              if eco in verify_by_eco and dedup_cands:
+                  existing = verify_by_eco[eco].setdefault(pkg, [])
+                  for c in dedup_cands:
+                      if c not in existing:
+                          existing.append(c)
+
+          # Batch-verify all candidate versions in ONE offline `trivy fs --skip-db-update` pass
+          # so we never recommend an intermediate "mode 2" version that still contains CVEs!
+          cand_vuln_counts = {}
+          trivy_bin = shutil.which("trivy") or os.path.expanduser("~/.local/bin/trivy-bin/trivy")
+          verify_root = "/tmp/trivy-verify"
+          shutil.rmtree(verify_root, ignore_errors=True)
+          has_verify_files = False
+
+          max_slots = max(
+              [len(vlist) for eco_map in verify_by_eco.values() for vlist in eco_map.values()] or [0]
+          )
+          for slot in range(max_slots):
+              slot_dir = os.path.join(verify_root, f"slot_{slot}")
+              npm_pkgs = {
+                  pkg: vlist[slot]
+                  for pkg, vlist in verify_by_eco["npm"].items()
+                  if slot < len(vlist)
+              }
+              if npm_pkgs:
+                  os.makedirs(slot_dir, exist_ok=True)
+                  lock_packages = {"": {"name": "trivy-verify", "version": "0.0.0", "dependencies": npm_pkgs}}
+                  for p_name, p_ver in npm_pkgs.items():
+                      lock_packages[f"node_modules/{p_name}"] = {"version": p_ver}
+                  with open(os.path.join(slot_dir, "package-lock.json"), "w", encoding="utf-8") as fh:
+                      json.dump({"name": "trivy-verify", "version": "0.0.0", "lockfileVersion": 3, "requires": True, "packages": lock_packages}, fh)
+                  has_verify_files = True
+
+              pypi_pkgs = [
+                  f"{pkg}=={vlist[slot]}"
+                  for pkg, vlist in verify_by_eco["pypi"].items()
+                  if slot < len(vlist)
+              ]
+              if pypi_pkgs:
+                  os.makedirs(slot_dir, exist_ok=True)
+                  with open(os.path.join(slot_dir, "requirements.txt"), "w", encoding="utf-8") as fh:
+                      fh.write("\n".join(pypi_pkgs) + "\n")
+                  has_verify_files = True
+
+              comp_pkgs = [
+                  {"name": pkg, "version": vlist[slot]}
+                  for pkg, vlist in verify_by_eco["composer"].items()
+                  if slot < len(vlist)
+              ]
+              if comp_pkgs:
+                  os.makedirs(slot_dir, exist_ok=True)
+                  with open(os.path.join(slot_dir, "composer.lock"), "w", encoding="utf-8") as fh:
+                      json.dump({"content-hash": "0", "packages": comp_pkgs, "packages-dev": []}, fh)
+                  has_verify_files = True
+
+          trivy_verified_ok = False
+          if has_verify_files and os.path.exists(trivy_bin):
+              verify_out = "/tmp/trivy-verify-out.json"
+              cmd = [
+                  trivy_bin, "fs",
+                  "--skip-db-update",
+                  "--scanners", "vuln",
+                  "--severity", "LOW,MEDIUM,HIGH,CRITICAL",
+                  "--format", "json",
+                  "--output", verify_out,
+                  "--quiet",
+                  verify_root,
+              ]
+              proc = subprocess.run(cmd, capture_output=True, text=True)
+              if proc.returncode == 0 and os.path.exists(verify_out):
+                  try:
+                      with open(verify_out, "r", encoding="utf-8") as vfh:
+                          vdata = json.load(vfh)
+                      trivy_verified_ok = True
+                      for vres in vdata.get("Results", []):
+                          veco = detect_ecosystem(vres.get("Type", ""), vres.get("Target", ""))
+                          for vv in vres.get("Vulnerabilities", []) or []:
+                              vpkg = (vv.get("PkgName") or "").lower()
+                              vver = vv.get("InstalledVersion") or ""
+                              vsev = (vv.get("Severity") or "").upper()
+                              bucket = cand_vuln_counts.setdefault((veco, vpkg, vver), {"hc": 0, "ml": 0})
+                              if vsev in {"HIGH", "CRITICAL"}:
+                                  bucket["hc"] += 1
+                              else:
+                                  bucket["ml"] += 1
+                  except Exception as exc:
+                      print(f"[{ts}] [WARN] Failed to parse Trivy candidate verification output: {exc}", file=sys.stderr)
+              else:
+                  print(f"[{ts}] [WARN] Trivy candidate verification returned {proc.returncode}: {proc.stderr[-300:]}", file=sys.stderr)
+
+          def format_safest_upgrade(g_key):
+              _, eco, pkg, installed, _ = g_key
+              cands, dist_latest, valid_min_map, unfixed = group_candidates[g_key]
+              inst_major = ver_key(installed)[0]
+
+              if trivy_verified_ok and eco in verify_by_eco and cands:
+                  zero_all = []
+                  zero_hc = []
+                  for c in cands:
+                      counts = cand_vuln_counts.get((eco, pkg.lower(), c), {"hc": 0, "ml": 0})
+                      if counts["hc"] == 0 and counts["ml"] == 0:
+                          zero_all.append(c)
+                      elif counts["hc"] == 0:
+                          zero_hc.append(c)
+
+                  tier = zero_all if zero_all else zero_hc
+                  badge = "0 CVEs" if zero_all else "0 HIGH/CRITICAL CVEs"
+                  if tier:
+                      tier_sorted = sorted(tier, key=ver_key, reverse=True)
+                      top_major = ver_key(tier_sorted[0])[0]
+                      # Prefer official dist-tags.latest when it is in the cleanest tier & top major line
+                      if dist_latest in tier and ver_key(dist_latest)[0] >= top_major:
+                          primary = dist_latest
+                      else:
+                          primary = tier_sorted[0]
+
+                      is_latest = (not dist_latest) or (ver_key(primary) >= ver_key(dist_latest))
+                      tag = f"latest, {badge}" if is_latest else f"verified {badge}"
+                      same_major_safe = [v for v in tier_sorted if ver_key(v)[0] == inst_major and v != primary]
+                      if same_major_safe and ver_key(primary)[0] != inst_major:
+                          return f"{primary} ({tag}; or {same_major_safe[0]} in v{inst_major}.x)"
+                      return f"{primary} ({tag})"
+
+                  # Even the newest version on the registry still has HIGH/CRITICAL CVEs!
+                  highest_cand = max(cands, key=ver_key)
+                  rem = cand_vuln_counts.get((eco, pkg.lower(), highest_cand), {}).get("hc", "?")
+                  return f"No CVE-free release available yet (latest {highest_cand} still has {rem} HIGH/CRITICAL CVE(s))"
+
+              # Fallback when ecosystem is unsupported for live verification or offline
+              if valid_min_map:
+                  # Prefer latest registry version >= valid_min_map if available
+                  if dist_latest:
+                      dm = ver_key(dist_latest)[0]
+                      if (dm in valid_min_map and ver_key(dist_latest) >= ver_key(valid_min_map[dm])) or dm > max(valid_min_map.keys()):
+                          return f"{dist_latest} (latest)"
+                  fix_text = " / ".join(valid_min_map[m] for m in sorted(valid_min_map, reverse=True))
+                  if unfixed:
+                      fix_text += f" ({unfixed} CVE(s) unfixed)"
+                  return fix_text
+              return "No fix available"
+
+          transitive_cve_count = 0
+          for g_key, items in vuln_groups.items():
+              target, eco, pkg, installed, rel = g_key
+              sevs = [i["sev"] for i in items]
+              top_sev = min(sevs, key=lambda s: SEV_ORDER.index(s) if s in SEV_ORDER else len(SEV_ORDER))
+              sev_summary = ", ".join(
+                  f"{sevs.count(s)} {s}" for s in SEV_ORDER if s in sevs
+              )
+              fix_text = format_safest_upgrade(g_key)
+              cve_list = "\n".join(f"    • {i['cve']} [{i['sev']}] {i['title']}" for i in items)
+              line = (
+                  f"- [{top_sev}] {pkg}@{installed} in {target} — {len(items)} CVE(s) ({sev_summary})\n"
+                  f"  Upgrade to: {fix_text}\n"
+                  f"{cve_list}"
+              )
+              if rel in TRANSITIVE_RELS:
+                  transitive_lines.append(line)
+                  transitive_cve_count += len(items)
+              else:
+                  direct_lines.append(line)
+
+          # trivy-details.txt is used in Job Summary & Telegram: direct dependencies only.
+          # Transitive vulnerabilities still fail the gate; full details are stored in the trivy-report artifact.
+          details = list(direct_lines)
+          if transitive_lines:
+              details.append(
+                  f"(+{len(transitive_lines)} transitive package(s) / {transitive_cve_count} CVE(s) "
+                  f"omitted — see trivy-report artifact)"
+              )
+              with open(".gate-reports/trivy-transitive-details.txt", "w", encoding="utf-8") as out_fh:
+                  out_fh.write("\n".join(transitive_lines))
+          if details:
               with open(".gate-reports/trivy-details.txt", "w", encoding="utf-8") as out_fh:
-                  out_fh.write("\n".join(vuln_lines))
+                  out_fh.write("\n".join(details))
           if secret_lines:
               with open(".gate-reports/trivy-secret-details.txt", "w", encoding="utf-8") as out_fh:
                   out_fh.write("\n".join(secret_lines))
-          if vuln_lines or secret_lines:
-              print(f"[{ts}] [GATE FAILED] Ditemukan {total_findings} temuan HIGH/CRITICAL oleh Trivy.", file=sys.stderr)
+          if vuln_groups or secret_lines:
+              print(f"[{ts}] [GATE FAILED] Found {total_findings} HIGH/CRITICAL finding(s) via Trivy.", file=sys.stderr)
               sys.exit(1)
 
-          print(f"[{ts}] Tidak ada temuan HIGH/CRITICAL dari Trivy.")
+          print(f"[{ts}] No HIGH/CRITICAL findings from Trivy.")
           PY
 
       - name: Upload Trivy Report
@@ -441,6 +1426,7 @@ jobs:
           name: trivy-report
           path: |
             .gate-reports/trivy-details.txt
+            .gate-reports/trivy-transitive-details.txt
             .gate-reports/trivy-secret-details.txt
           if-no-files-found: ignore
           retention-days: 1
@@ -448,7 +1434,7 @@ jobs:
   notify-telegram:
     name: Notify Telegram
     runs-on: ubuntu-latest
-    needs: [trufflehog, semgrep, trivy]
+    needs: [trufflehog, semgrep, joern, trivy]
     if: always()
     permissions:
       contents: read
@@ -469,6 +1455,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TRUFFLEHOG_RESULT: ${{ needs.trufflehog.result }}
           SEMGREP_RESULT: ${{ needs.semgrep.result }}
+          JOERN_RESULT: ${{ needs.joern.result }}
           TRIVY_RESULT: ${{ needs.trivy.result }}
           REPO_NAME: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
@@ -498,6 +1485,7 @@ jobs:
 
           res_truffle = os.environ.get("TRUFFLEHOG_RESULT", "unknown")
           res_semgrep = os.environ.get("SEMGREP_RESULT", "unknown")
+          res_joern = os.environ.get("JOERN_RESULT", "unknown")
           res_trivy = os.environ.get("TRIVY_RESULT", "unknown")
 
           def fmt_status(s: str) -> str:
@@ -512,27 +1500,34 @@ jobs:
 
           d_truffle = read_report("trufflehog-details.txt")
           d_semgrep = read_report("semgrep-details.txt")
+          d_joern = read_report("joern-details.txt")
           d_trivy = read_report("trivy-details.txt")
           d_trivy_secret = read_report("trivy-secret-details.txt")
 
-          # Gabungkan temuan secret dari TruffleHog & Trivy ke satu section
+          # Combine secret findings from TruffleHog & Trivy into a single section
           d_secret = "\n".join(x for x in (d_truffle, d_trivy_secret) if x)
 
           def with_fallback(content: str, result: str) -> str:
-              # Job gagal tapi report tidak terkirim (mis. error sebelum scan / upload artifact gagal)
+              # Job failed without producing a report file (e.g. failed before scan or artifact upload)
               if content or result == "success":
                   return content
-              return f"- Detail tidak tersedia (status job: {result}). Cek log di workflow run."
+              return f"- Details unavailable (job status: {result}). Check workflow run logs."
 
           d_secret = with_fallback(d_secret, res_truffle)
           d_semgrep = with_fallback(d_semgrep, res_semgrep)
+          d_joern = with_fallback(d_joern, res_joern)
           d_trivy = with_fallback(d_trivy, res_trivy if not d_trivy_secret else "success")
 
-          all_ok = (res_truffle == "success" and res_semgrep == "success" and res_trivy == "success")
-          header_gh = "✅ **Security Gate Passed**" if all_ok else "🚨 **Security Gate Alert — Merge Diblokir**"
+          all_ok = (
+              res_truffle == "success"
+              and res_semgrep == "success"
+              and res_joern == "success"
+              and res_trivy == "success"
+          )
+          header_gh = "✅ **Security Gate Passed**" if all_ok else "🚨 **Security Gate Alert — Merge Blocked**"
           header_tg = "✅ <b>Security Gate Passed</b>" if all_ok else "🚨 <b>Security Gate Alert</b>"
 
-          # 1. Susun GitHub Actions Job Summary & PR Comment (Markdown)
+          # 1. Build GitHub Actions Job Summary & PR Comment (Markdown)
           md_parts = [
               header_gh,
               "",
@@ -540,15 +1535,18 @@ jobs:
               "| :--- | :--- |",
               f"| Secret Scan (TruffleHog) | {fmt_status(res_truffle)} |",
               f"| Code Scan (Semgrep) | {fmt_status(res_semgrep)} |",
+              f"| Code Scan (Joern) | {fmt_status(res_joern)} |",
               f"| Dependency Scan (Trivy) | {fmt_status(res_trivy)} |",
           ]
           if d_secret:
-              md_parts.extend(["", "### 🔑 Detail Secret Leak (TruffleHog / Trivy)", "```text", d_secret, "```"])
+              md_parts.extend(["", "### 🔑 Secret Leak Details (TruffleHog / Trivy)", "```text", d_secret, "```"])
           if d_semgrep:
-              md_parts.extend(["", "### 🐛 Detail Code Scan (Semgrep)", "```text", d_semgrep, "```"])
+              md_parts.extend(["", "### 🐛 Code Scan Details (Semgrep)", "```text", d_semgrep, "```"])
+          if d_joern:
+              md_parts.extend(["", "### 🧠 Code Scan Details (Joern)", "```text", d_joern, "```"])
           if d_trivy:
-              md_parts.extend(["", "### 📦 Detail Dependency (Trivy)", "```text", d_trivy, "```"])
-          md_parts.extend(["", f"🔗 [Lihat Detail Workflow Run]({run_url})"])
+              md_parts.extend(["", "### 📦 Dependency Scan Details (Trivy)", "```text", d_trivy, "```"])
+          md_parts.extend(["", f"🔗 [View Workflow Run Details]({run_url})"])
           summary_md = "\n".join(md_parts)
 
           step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -556,7 +1554,7 @@ jobs:
               with open(step_summary, "a", encoding="utf-8") as fh:
                   fh.write(summary_md + "\n")
 
-          # 2. Kirim komentar ke PR jika event pull_request
+          # 2. Post summary comment to PR when triggered by pull_request
           if event_name == "pull_request" and pr_number and gh_token:
               req = urllib.request.Request(
                   f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments",
@@ -572,13 +1570,13 @@ jobs:
               try:
                   with urllib.request.urlopen(req, timeout=15) as resp:
                       if resp.status == 201:
-                          print(f"[{ts}] [run_id={run_id}] Komentar ringkasan berhasil dikirim ke PR #{pr_number}.")
+                          print(f"[{ts}] [run_id={run_id}] Summary comment posted to PR #{pr_number}.")
               except Exception as exc:
-                  print(f"[{ts}] [run_id={run_id}] [WARN] Gagal mengirim komentar PR: {exc}", file=sys.stderr)
+                  print(f"[{ts}] [run_id={run_id}] [WARN] Failed to post PR comment: {exc}", file=sys.stderr)
 
-          # 3. Kirim ke Telegram jika secret tersedia (opsional)
+          # 3. Send Telegram notification if secrets are configured (optional)
           if not tg_token or not tg_chat_id:
-              print(f"[{ts}] [run_id={run_id}] Secret TELEGRAM_TOKEN/TELEGRAM_CHAT_ID kosong; pengiriman Telegram dilewati.")
+              print(f"[{ts}] [run_id={run_id}] TELEGRAM_TOKEN/TELEGRAM_CHAT_ID not set; skipping Telegram notification.")
               sys.exit(0)
 
           tg_lines = [
@@ -587,6 +1585,7 @@ jobs:
               "",
               f"• <b>Secret Scan (TruffleHog):</b> {html.escape(fmt_status(res_truffle))}",
               f"• <b>Code Scan (Semgrep):</b> {html.escape(fmt_status(res_semgrep))}",
+              f"• <b>Code Scan (Joern):</b> {html.escape(fmt_status(res_joern))}",
               f"• <b>Dependency Scan (Trivy):</b> {html.escape(fmt_status(res_trivy))}",
           ]
 
@@ -597,14 +1596,15 @@ jobs:
               tg_lines.append(title)
               tg_lines.append(f"<pre>{html.escape(content)}</pre>")
 
-          append_section("🔑 <b>Detail Secret Leak:</b>", d_secret)
-          append_section("🐛 <b>Detail Code Scan (Semgrep):</b>", d_semgrep)
-          append_section("📦 <b>Detail Dependency (Trivy):</b>", d_trivy)
+          append_section("🔑 <b>Secret Leak Details:</b>", d_secret)
+          append_section("🐛 <b>Code Scan Details (Semgrep):</b>", d_semgrep)
+          append_section("🧠 <b>Code Scan Details (Joern):</b>", d_joern)
+          append_section("📦 <b>Dependency Scan Details (Trivy):</b>", d_trivy)
 
-          footer = f'\n\n🔗 <a href="{html.escape(run_url, quote=True)}">Lihat Detail Workflow Run</a>'
+          footer = f'\n\n🔗 <a href="{html.escape(run_url, quote=True)}">View Workflow Run Details</a>'
           tg_lines.append(footer.lstrip("\n"))
 
-          # Pecah pesan menjadi beberapa bagian jika melebihi batas 4096 karakter Telegram
+          # Split message into chunks if it exceeds Telegram's 4096-character limit
           chunks = []
           current = []
           current_len = 0
@@ -612,7 +1612,6 @@ jobs:
           max_chunk = 3800
 
           for raw_line in "\n".join(tg_lines).split("\n"):
-              # Jika 1 baris sendiri sangat panjang, pecah per 3500 karakter
               sub_lines = [raw_line[i:i+3500] for i in range(0, len(raw_line), 3500)] if len(raw_line) > 3500 else [raw_line]
               for line in sub_lines:
                   add_len = len(line) + 1
@@ -657,8 +1656,8 @@ jobs:
                   print(f"[{ts}] [run_id={run_id}] [ERROR] Telegram API HTTP {exc.code} (part {idx}/{len(chunks)}): {err_body}", file=sys.stderr)
                   sys.exit(1)
               except Exception as exc:
-                  print(f"[{ts}] [run_id={run_id}] [ERROR] Gagal menghubungi Telegram Bot API (part {idx}/{len(chunks)}): {exc}", file=sys.stderr)
+                  print(f"[{ts}] [run_id={run_id}] [ERROR] Failed to contact Telegram Bot API (part {idx}/{len(chunks)}): {exc}", file=sys.stderr)
                   sys.exit(1)
 
-          print(f"[{ts}] [run_id={run_id}] Notifikasi Telegram berhasil dikirim ({len(chunks)} pesan).")
+          print(f"[{ts}] [run_id={run_id}] Telegram notification sent successfully ({len(chunks)} message(s)).")
           PY

@@ -1,4 +1,4 @@
-# Direktori dependensi & build output
+# Dependency & build output directories
 node_modules/
 dist/
 build/
@@ -10,15 +10,16 @@ vendor/
 .venv/
 venv/
 __pycache__/
+.gate-reports/
 
-# File minified & lockfile
+# Minified files & lockfiles
 *.min.js
 *.min.css
 package-lock.json
 yarn.lock
 pnpm-lock.yaml
 
-# Test & fixture (sesuaikan jika ingin tetap memindai folder test)
+# Tests & fixtures (adjust if you want to scan test directories)
 **/*.test.ts
 **/*.test.js
 **/*.spec.ts

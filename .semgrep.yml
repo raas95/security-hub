@@ -5,7 +5,7 @@ rules:
   - id: custom.js.no-eval-or-function
     languages: [javascript, typescript]
     severity: ERROR
-    message: "Hindari eval() atau new Function() karena berisiko Code Injection / RCE."
+    message: "Avoid eval() or new Function() due to Code Injection / RCE risks."
     metadata:
       category: security
       cwe: "CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code"
@@ -17,7 +17,7 @@ rules:
   - id: custom.js.no-innerhtml-xss
     languages: [javascript, typescript]
     severity: ERROR
-    message: "Jangan assign langsung ke innerHTML/outerHTML atau dangerouslySetInnerHTML (risiko XSS). Gunakan textContent atau sanitasi terlebih dahulu."
+    message: "Do not assign directly to innerHTML/outerHTML or use dangerouslySetInnerHTML without sanitization (XSS risk). Use textContent instead."
     metadata:
       category: security
       cwe: "CWE-79: Cross-site Scripting (XSS)"
@@ -25,13 +25,13 @@ rules:
     pattern-either:
       - pattern: $EL.innerHTML = $VAL
       - pattern: $EL.outerHTML = $VAL
-      - pattern: |
-          dangerouslySetInnerHTML={{ __html: $VAL }}
+      - pattern: <$EL dangerouslySetInnerHTML={$VAL} />
+      - pattern: "{ dangerouslySetInnerHTML: $VAL }"
 
   - id: custom.js.sql-string-concat
     languages: [javascript, typescript]
     severity: ERROR
-    message: "Potensi SQL Injection: gunakan parameterized query / prepared statement, jangan concat string atau template literal ke SQL."
+    message: "Potential SQL Injection: use parameterized queries / prepared statements instead of string concatenation or template literals."
     metadata:
       category: security
       cwe: "CWE-89: SQL Injection"
@@ -45,7 +45,7 @@ rules:
   - id: custom.js.tls-reject-unauthorized-false
     languages: [javascript, typescript]
     severity: ERROR
-    message: "Jangan matikan verifikasi sertifikat TLS (rejectUnauthorized: false) karena rentan serangan MITM."
+    message: "Do not disable TLS certificate verification (rejectUnauthorized: false) as it exposes connections to MITM attacks."
     metadata:
       category: security
       cwe: "CWE-295: Improper Certificate Validation"
@@ -55,7 +55,7 @@ rules:
   - id: custom.js.weak-crypto-hash
     languages: [javascript, typescript]
     severity: WARNING
-    message: "Algoritma hash MD5/SHA1 sudah lemah. Gunakan SHA-256 atau algoritma hashing password (bcrypt/argon2) jika untuk kredensial."
+    message: "MD5/SHA1 hash algorithms are cryptographically weak. Use SHA-256 or a password hashing algorithm (bcrypt/argon2) for credentials."
     metadata:
       category: security
       cwe: "CWE-328: Use of Weak Hash"
@@ -69,7 +69,7 @@ rules:
   - id: custom.python.no-eval-exec
     languages: [python]
     severity: ERROR
-    message: "Hindari penggunaan eval() dan exec() karena berisiko eksekusi kode sewenang-wenang."
+    message: "Avoid eval() and exec() due to arbitrary code execution risks."
     metadata:
       category: security
       cwe: "CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code"
@@ -80,7 +80,7 @@ rules:
   - id: custom.python.sql-string-formatting
     languages: [python]
     severity: ERROR
-    message: "Potensi SQL Injection: gunakan parameterized query (placeholder %s / ?), hindari f-string atau format() di query SQL."
+    message: "Potential SQL Injection: use parameterized queries (placeholders %s / ?), avoid f-strings or format() in SQL queries."
     metadata:
       category: security
       cwe: "CWE-89: SQL Injection"
@@ -93,7 +93,7 @@ rules:
   - id: custom.python.subprocess-shell-true
     languages: [python]
     severity: ERROR
-    message: "Hindari shell=True pada subprocess karena rentan OS Command Injection."
+    message: "Avoid shell=True in subprocess calls due to OS Command Injection risks."
     metadata:
       category: security
       cwe: "CWE-78: OS Command Injection"
@@ -105,7 +105,7 @@ rules:
   - id: custom.python.requests-verify-false
     languages: [python]
     severity: ERROR
-    message: "Jangan menonaktifkan verifikasi SSL/TLS (verify=False) pada requests."
+    message: "Do not disable SSL/TLS certificate verification (verify=False) in requests."
     metadata:
       category: security
       cwe: "CWE-295: Improper Certificate Validation"
@@ -118,7 +118,7 @@ rules:
   - id: custom.python.insecure-pickle
     languages: [python]
     severity: ERROR
-    message: "Deserialisasi menggunakan pickle tidak aman untuk data tak tepercaya (risiko RCE). Gunakan JSON atau format aman lainnya."
+    message: "Deserializing untrusted data with pickle is unsafe (RCE risk). Use JSON or another safe serialization format."
     metadata:
       category: security
       cwe: "CWE-502: Deserialization of Untrusted Data"
