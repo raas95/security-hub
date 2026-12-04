@@ -70,10 +70,10 @@ on:
         required: false
         default: true
       joern_version:
-        description: "Pinned stable Joern release tag (e.g. 'v4.0.697'). Never use 'latest'."
+        description: "Pinned stable Joern release tag (e.g. 'v4.0.699'). Never use 'latest'."
         type: string
         required: false
-        default: "v4.0.697"
+        default: "v4.0.699"
     # Secret opsional dari repo pemanggil, hanya untuk notifikasi Telegram
     secrets:
       TELEGRAM_TOKEN:
@@ -135,7 +135,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # Ambil seluruh riwayat commit supaya TruffleHog bisa scan diff tiap commit dengan akurat
           fetch-depth: 0
@@ -186,9 +186,10 @@ jobs:
 
           # Tanpa --fail: kode exit ditentukan oleh klasifikasi di bawah. Exit non-zero di sini = scan error.
           set +e
+          # Image di-pin ke tag + digest sha256: tag bisa ditimpa, digest tidak (aman dari supply-chain)
           docker run --rm \
             -v "${WORKSPACE_DIR}:/workdir" \
-            ghcr.io/trufflesecurity/trufflehog:3.88.0 \
+            ghcr.io/trufflesecurity/trufflehog:3.100.1@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452 \
             git file:///workdir \
             "${BRANCH_ARGS[@]}" \
             --results="${TRUFFLEHOG_RESULTS}" \
@@ -278,7 +279,7 @@ jobs:
       # Simpan detail temuan sebagai artifact supaya bisa dibaca job notify-telegram
       - name: Upload TruffleHog Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: trufflehog-report
           path: |
@@ -295,11 +296,11 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # Jalankan langsung di runner (bukan container Alpine) supaya bash & upload-artifact selalu tersedia
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -309,7 +310,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .gate-reports
-          if ! python -m pip install --disable-pip-version-check -q "semgrep==1.187.0" 2> .gate-reports/semgrep-install.log; then
+          if ! python -m pip install --disable-pip-version-check -q "semgrep==1.188.0" 2> .gate-reports/semgrep-install.log; then
             echo "- [EXECUTION ERROR] Failed to install Semgrep: $(tail -c 800 .gate-reports/semgrep-install.log)" > .gate-reports/semgrep-details.txt
             cat .gate-reports/semgrep-install.log >&2
             exit 1
@@ -612,7 +613,7 @@ jobs:
       # Simpan detail temuan sebagai artifact supaya bisa dibaca job notify-telegram
       - name: Upload Semgrep Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: semgrep-report
           path: .gate-reports/semgrep-details.txt
@@ -635,10 +636,10 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Java 21 (Required by Joern)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
@@ -654,15 +655,15 @@ jobs:
 
           # Tolak tag mengambang (latest) dan pastikan format versi semver valid
           if [ "${JOERN_VERSION}" = "latest" ] || ! printf '%s' "${JOERN_VERSION}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "- [CONFIG ERROR] joern_version harus versi stabil terpin (contoh: v4.0.697), bukan '${JOERN_VERSION}'." > .gate-reports/joern-details.txt
-            echo "[ERROR] Invalid joern_version: '${JOERN_VERSION}'. Expected pinned tag like v4.0.697." >&2
+            echo "- [CONFIG ERROR] joern_version harus versi stabil terpin (contoh: v4.0.699), bukan '${JOERN_VERSION}'." > .gate-reports/joern-details.txt
+            echo "[ERROR] Invalid joern_version: '${JOERN_VERSION}'. Expected pinned tag like v4.0.699." >&2
             exit 1
           fi
 
       # Pakai cache Joern supaya tidak download ulang setiap run
       - name: Cache Joern CLI & QueryDB
         id: joern-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.joern-cache
           key: joern-${{ runner.os }}-${{ inputs.joern_version }}
@@ -692,7 +693,7 @@ jobs:
       # Simpan Joern ke cache untuk run berikutnya
       - name: Save Joern CLI & QueryDB Cache
         if: steps.joern-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ~/.joern-cache
           key: joern-${{ runner.os }}-${{ inputs.joern_version }}
@@ -1218,7 +1219,7 @@ jobs:
       # Simpan detail temuan sebagai artifact supaya bisa dibaca job notify-telegram
       - name: Upload Joern Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: joern-report
           path: .gate-reports/joern-details.txt
@@ -1233,7 +1234,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Prepare Report Directory & Ephemeral Lockfile (if missing)
         run: |
@@ -1292,6 +1293,8 @@ jobs:
         # Pin ke commit SHA (v0.36.0) - tag trivy-action pernah di-force-push saat insiden supply-chain
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
+          # Versi Trivy CLI di-pin eksplisit (default bawaan trivy-action v0.36.0 masih v0.70.0)
+          version: v0.77.0
           scan-type: fs
           scanners: vuln,secret
           severity: HIGH,CRITICAL
@@ -1851,7 +1854,7 @@ jobs:
       # Simpan detail temuan sebagai artifact supaya bisa dibaca job notify-telegram
       - name: Upload Trivy Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: trivy-report
           path: |
@@ -1873,7 +1876,7 @@ jobs:
     steps:
       # Ambil semua artifact *-report dari job scanner ke folder .gate-reports/
       - name: Download Scan Reports
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           path: .gate-reports
