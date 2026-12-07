@@ -4,9 +4,11 @@
 # Dipanggil dari repo lain lewat `uses: .../security-gate.yml@main` saat ada PR/push.
 # Menjalankan 4 pengecekan keamanan secara paralel, lalu menggabungkan hasilnya:
 #   1. trufflehog      -> cari secret (password/API key/token) di riwayat commit
-#   2. semgrep         -> cari pola kode berbahaya (SQL injection, XSS, eval, dll)
-#   3. joern           -> lacak alur data dari input user ke fungsi berbahaya (taint)
-#   4. trivy           -> cari library ber-CVE + saran versi upgrade yang aman
+#   2. semgrep         -> cari pola kode berbahaya (SQL injection, XSS, eval, dll); hanya file Node.js/JS/TS, React, Vue dan HTML
+#   3. joern           -> lacak alur data dari input user ke fungsi berbahaya (taint);
+#                         hanya Node.js/Express, JS/TS browser (DOM), React, Vue dan <script> di file HTML
+#   4. trivy           -> cari library ber-CVE + saran versi upgrade yang aman;
+#                         hanya paket Node.js (npm/yarn/pnpm/bun) + library CDN di <script src> HTML
 #   5. notify-telegram -> gabung semua laporan jadi komentar PR + notifikasi Telegram
 #
 # Tiap job scanner menulis detail temuan ke .gate-reports/<tool>-details.txt,
@@ -28,7 +30,7 @@ on:
         description: "Space-separated list of Semgrep rulesets/paths (e.g. 'p/default p/security-audit p/owasp-top-ten')"
         type: string
         required: false
-        default: "p/default p/security-audit p/owasp-top-ten"
+        default: "p/default p/security-audit p/owasp-top-ten p/expressjs p/react p/cwe-top-25"
       semgrep_fail_severities:
         description: "Comma-separated Semgrep severities that fail the pipeline (e.g. 'ERROR' or 'ERROR,WARNING')"
         type: string
@@ -107,7 +109,7 @@ env:
       {"cwe":["CWE-502"],"kw":["deserializ","pickle","yaml.load","unserialize"],
        "fix":"Jangan deserialisasi data user dengan format yang bisa menjalankan kode. Pakai JSON atau yaml.safe_load."},
       {"cwe":["CWE-611"],"kw":["xxe","xml external"],
-       "fix":"Matikan external entity / DTD di parser XML (mis. pakai defusedxml di Python)."},
+       "fix":"Matikan external entity / DTD di parser XML (mis. libxmljs: noent: false, nonet: true)."},
       {"cwe":["CWE-943"],"kw":["nosql"],
        "fix":"Pastikan input bertipe string (bukan objek) sebelum dipakai di query MongoDB, dan tolak operator $ dari user."},
       {"cwe":["CWE-1321"],"kw":["prototype-pollution","prototype pollution","__proto__"],
@@ -115,7 +117,11 @@ env:
       {"cwe":["CWE-601"],"kw":["open-redirect","open redirect"],
        "fix":"Redirect hanya ke path relatif atau host dari whitelist. Jangan redirect ke URL mentah dari user."},
       {"cwe":["CWE-352"],"kw":["csrf"],
-       "fix":"Aktifkan proteksi CSRF token untuk request yang mengubah data."},
+       "fix":"Set cookie session sameSite: 'lax' atau 'strict', dan untuk request yang mengubah data pakai CSRF token (csrf-csrf / csrf-sync)."},
+      {"cwe":["CWE-200","CWE-209"],"kw":["error-details","information exposure","stack trace"],
+       "fix":"Jangan kirim objek error / stack trace / detail SQL ke client. Log di server (dengan error id), lalu kirim pesan umum + error id."},
+      {"cwe":["CWE-770","CWE-400","CWE-789"],"kw":["multer","resource exhaustion","allocation","without limits"],
+       "fix":"Beri batas: multer limits { fileSize, files }, dan clamp angka dari request, mis. Math.min(Number(req.query.limit) || 20, 100)."},
       {"cwe":["CWE-1333"],"kw":["redos","regular expression denial"],
        "fix":"Jangan bangun regex dari input user. Batasi panjang input dan hindari nested quantifier."},
       {"cwe":["CWE-295"],"kw":["rejectunauthorized","verify=false","certificate validation"],
@@ -383,46 +389,194 @@ jobs:
               pattern-either:
                 - pattern: $CRYPTO.createHash("md5")
                 - pattern: $CRYPTO.createHash("sha1")
-            - id: custom.python.no-eval-exec
-              languages: [python]
+            # CWE-502: library ini bisa menjalankan kode yang ikut di dalam data serial (RCE). JSON.parse aman
+            - id: custom.js.insecure-deserialization
+              languages: [javascript, typescript]
               severity: ERROR
-              message: "Avoid eval() and exec() due to arbitrary code execution risks."
+              message: "Insecure deserialization (CWE-502): this library can execute code embedded in the serialized data (RCE). Use JSON.parse for untrusted data."
+              metadata:
+                cwe: ["CWE-502: Deserialization of Untrusted Data"]
               pattern-either:
-                - pattern: eval(...)
-                - pattern: exec(...)
-            - id: custom.python.sql-string-formatting
-              languages: [python]
+                - patterns:
+                    - pattern-either:
+                        - pattern-inside: |
+                            $S = require("node-serialize")
+                            ...
+                        - pattern-inside: |
+                            import $S from "node-serialize"
+                            ...
+                        - pattern-inside: |
+                            import * as $S from "node-serialize"
+                            ...
+                    - pattern: $S.unserialize(...)
+                - pattern: require("node-serialize").unserialize(...)
+                - patterns:
+                    - pattern-either:
+                        - pattern-inside: |
+                            $S = require("serialize-to-js")
+                            ...
+                        - pattern-inside: |
+                            import $S from "serialize-to-js"
+                            ...
+                    - pattern: $S.deserialize(...)
+                - patterns:
+                    - pattern-either:
+                        - pattern-inside: |
+                            $S = require("funcster")
+                            ...
+                        - pattern-inside: |
+                            import $S from "funcster"
+                            ...
+                    - pattern: $S.deepDeserialize(...)
+                - patterns:
+                    - pattern-either:
+                        - pattern-inside: |
+                            $S = require("cryo")
+                            ...
+                        - pattern-inside: |
+                            import $S from "cryo"
+                            ...
+                    - pattern: $S.parse(...)
+            # CWE-352: session berbasis cookie tanpa sameSite lax/strict dan tanpa middleware CSRF token
+            # CWE-200: objek error / stack trace / detail SQL dikirim ke client
+            # CWE-770: upload multer tanpa limits, dan ukuran alokasi / limit query dari request tanpa Math.min
+            - id: custom.js.csrf-session-without-protection
+              languages: [javascript, typescript]
               severity: ERROR
-              message: "Potential SQL Injection: use parameterized queries instead of f-strings or format() in SQL queries."
-              pattern-either:
-                - pattern: $CURSOR.execute(f"...", ...)
-                - pattern: $CURSOR.execute($SQL % $ARGS, ...)
-                - pattern: $CURSOR.execute($SQL.format(...), ...)
-                - pattern: $CURSOR.execute($SQL + $ARGS, ...)
-            - id: custom.python.subprocess-shell-true
-              languages: [python]
+              message: "CSRF risk (CWE-352): cookie-based session without CSRF protection. Set cookie sameSite to 'lax'/'strict', or add a CSRF token middleware (csrf-csrf / csrf-sync)."
+              metadata:
+                cwe: ["CWE-352: Cross-Site Request Forgery (CSRF)"]
+              patterns:
+                - pattern-either:
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                $S = require("express-session")
+                                ...
+                            - pattern-inside: |
+                                import $S from "express-session"
+                                ...
+                        - pattern: $S(...)
+                        - pattern-not: '$S({..., cookie: {..., sameSite: "strict", ...}, ...})'
+                        - pattern-not: '$S({..., cookie: {..., sameSite: "lax", ...}, ...})'
+                        - pattern-not: '$S({..., cookie: {..., sameSite: true, ...}, ...})'
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                $S = require("cookie-session")
+                                ...
+                            - pattern-inside: |
+                                import $S from "cookie-session"
+                                ...
+                        - pattern: $S(...)
+                        - pattern-not: '$S({..., sameSite: "strict", ...})'
+                        - pattern-not: '$S({..., sameSite: "lax", ...})'
+                        - pattern-not: '$S({..., sameSite: true, ...})'
+                # Sudah pakai middleware CSRF token di file yang sama: dianggap aman
+                - pattern-not-inside: |
+                    $C = require("csrf-csrf")
+                    ...
+                - pattern-not-inside: |
+                    $C = require("csrf-sync")
+                    ...
+                - pattern-not-inside: |
+                    $C = require("csurf")
+                    ...
+                - pattern-not-inside: |
+                    $C = require("lusca")
+                    ...
+                - pattern-not-inside: |
+                    import $C from "csrf-csrf"
+                    ...
+                - pattern-not-inside: |
+                    import { $C } from "csrf-csrf"
+                    ...
+                - pattern-not-inside: |
+                    import { $C } from "csrf-sync"
+                    ...
+            - id: custom.js.error-details-in-response
+              languages: [javascript, typescript]
               severity: ERROR
-              message: "Avoid shell=True in subprocess calls due to OS Command Injection risks."
-              pattern-either:
-                - pattern: subprocess.run(..., shell=True, ...)
-                - pattern: subprocess.Popen(..., shell=True, ...)
-                - pattern: subprocess.call(..., shell=True, ...)
-            - id: custom.python.requests-verify-false
-              languages: [python]
+              message: "Information exposure (CWE-200): error object / stack trace / SQL detail is sent to the client. Log it server-side and return a generic message with an error id."
+              metadata:
+                cwe: ["CWE-200: Exposure of Sensitive Information to an Unauthorized Actor"]
+              patterns:
+                - pattern-either:
+                    - pattern: $R.$SEND(<... $E.stack ...>)
+                    - pattern: $R.$SEND(<... $E.sqlMessage ...>)
+                    - pattern: $R.$SEND(<... $E.sql ...>)
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                try { ... } catch ($E) { ... }
+                            - pattern-inside: |
+                                function ($E, $REQ, $RESP, $NEXT) { ... }
+                            - pattern-inside: |
+                                ($E, $REQ, $RESP, $NEXT) => { ... }
+                            - pattern-inside: |
+                                $P.catch(($E) => { ... })
+                            - pattern-inside: |
+                                $P.catch(($E) => $BODY)
+                        - pattern-either:
+                            - pattern: $R.$SEND($E)
+                            - pattern: '$R.$SEND({..., $K: $E, ...})'
+                - metavariable-regex:
+                    metavariable: $SEND
+                    regex: ^(send|json|jsonp|end|write|render)$
+            - id: custom.js.multer-without-limits
+              languages: [javascript, typescript]
               severity: ERROR
-              message: "Do not disable SSL/TLS certificate verification (verify=False) in requests."
-              pattern-either:
-                - pattern: requests.get(..., verify=False, ...)
-                - pattern: requests.post(..., verify=False, ...)
-                - pattern: requests.put(..., verify=False, ...)
-                - pattern: requests.delete(..., verify=False, ...)
-            - id: custom.python.insecure-pickle
-              languages: [python]
+              message: "Unbounded upload (CWE-770): multer without limits lets clients upload files of any size/count (disk/memory exhaustion). Set limits: { fileSize, files }."
+              metadata:
+                cwe: ["CWE-770: Allocation of Resources Without Limits or Throttling"]
+              patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        $M = require("multer")
+                        ...
+                    - pattern-inside: |
+                        import $M from "multer"
+                        ...
+                - pattern-either:
+                    - pattern: $M()
+                    - pattern: $M({...})
+                - pattern-not: '$M({..., limits: $L, ...})'
+            - id: custom.js.user-controlled-allocation
+              languages: [javascript, typescript]
               severity: ERROR
-              message: "Deserializing untrusted data with pickle is unsafe (RCE risk)."
-              pattern-either:
-                - pattern: pickle.loads(...)
-                - pattern: pickle.load(...)
+              message: "Resource exhaustion (CWE-770): a size/count from the request controls an allocation or query limit. Clamp it, e.g. Math.min(Number(req.query.limit) || 20, 100)."
+              metadata:
+                cwe: ["CWE-770: Allocation of Resources Without Limits or Throttling"]
+              mode: taint
+              pattern-sources:
+                - pattern-either:
+                    - pattern: $REQ.query
+                    - pattern: $REQ.body
+                    - pattern: $REQ.params
+                    - pattern: $REQ.headers
+              pattern-sanitizers:
+                - pattern: Math.min(...)
+                - pattern: Math.max(...)
+              pattern-sinks:
+                - patterns:
+                    - pattern-either:
+                        - pattern: Buffer.alloc($X, ...)
+                        - pattern: Buffer.allocUnsafe($X)
+                        - pattern: new Array($X)
+                        - pattern: Array($X)
+                        - pattern: $S.repeat($X)
+                        - pattern: $Q.limit($X)
+                        - pattern: '$Q.$FIND(..., {..., limit: $X, ...}, ...)'
+                        - pattern: '$Q.$FIND(..., {..., take: $X, ...}, ...)'
+                    - focus-metavariable: $X
+            # Semgrep tidak lagi punya parser Vue, jadi v-html di <template> dicek dengan mode generic (teks)
+            - id: custom.vue.v-html-xss
+              languages: [generic]
+              paths:
+                include: ["*.vue"]
+              severity: ERROR
+              message: "Avoid v-html with untrusted data (XSS risk). Use {{ }} interpolation (auto-escaped) or sanitize with DOMPurify."
+              pattern-regex: '\bv-html\s*='
           YAML
             CONFIG_ARGS+=("--config" ".gate-reports/hub-semgrep.yml")
           fi
@@ -442,11 +596,83 @@ jobs:
             done
           fi
 
+          # Rule JS Semgrep tidak membaca isi HTML / Vue (dukungan Vue dihapus sejak Semgrep 1.93.0).
+          # Isi <script> disalin ke file sementara <nama>.__inline__.js (atau .ts kalau lang="ts")
+          # dengan nomor baris yang sama, lalu dihapus lagi setelah scan.
+          node - <<'JS'
+          const fs = require("fs");
+          const path = require("path");
+          const skipDirs = new Set([".git", ".gate-reports", "node_modules", "dist", "build", "out", "coverage", "vendor"]);
+          const re = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+          const created = [];
+          function extract(html) {
+            const out = [];
+            let last = 0;
+            let found = false;
+            let isTs = false;
+            let m;
+            re.lastIndex = 0;
+            while ((m = re.exec(html)) !== null) {
+              const attrs = m[1];
+              const body = m[2];
+              const bodyStart = m.index + m[0].indexOf(">") + 1;
+              const t = /\btype\s*=\s*["']?([^"'\s>]+)/i.exec(attrs);
+              const type = t ? t[1].toLowerCase() : "";
+              const isJs = !type || type === "module" || /javascript|ecmascript/.test(type);
+              if (!isJs || /\bsrc\s*=/i.test(attrs) || !body.trim()) continue;
+              // <script lang="ts"> (umum di Vue) diekstrak sebagai TypeScript
+              if (/\blang\s*=\s*["']?tsx?\b/i.test(attrs)) isTs = true;
+              out.push(html.slice(last, bodyStart).replace(/[^\n]/g, ""));
+              out.push(body);
+              last = bodyStart + body.length;
+              found = true;
+            }
+            if (!found) return null;
+            out.push(html.slice(last).replace(/[^\n]/g, ""));
+            return { code: out.join(""), ext: isTs ? ".ts" : ".js" };
+          }
+          function walk(dir) {
+            for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, e.name);
+              if (e.isDirectory()) {
+                if (!skipDirs.has(e.name)) walk(full);
+              } else if (e.isFile() && /\.(html?|vue)$/i.test(e.name)) {
+                try {
+                  const res = extract(fs.readFileSync(full, "utf8"));
+                  if (res) {
+                    const out = full + ".__inline__" + res.ext;
+                    fs.writeFileSync(out, res.code, "utf8");
+                    created.push(out);
+                  }
+                } catch (err) {
+                  console.error(`[WARN] Gagal ekstrak <script> dari ${full}: ${err.message}`);
+                }
+              }
+            }
+          }
+          walk(".");
+          fs.writeFileSync(".gate-reports/semgrep-inline-files.txt", created.join("\n"), "utf8");
+          console.log(`[INFO] ${created.length} file HTML/Vue berisi <script> ikut di-scan Semgrep`);
+          JS
+
+          # Semgrep hanya men-scan file Node.js/JS/TS, React (jsx/tsx), Vue dan HTML; bahasa lain dilewati
+          INCLUDE_ARGS=()
+          for ext in js jsx ts tsx mjs cjs html htm vue; do
+            INCLUDE_ARGS+=("--include" "*.${ext}")
+          done
+
           # Jalankan Semgrep tanpa langsung keluar supaya error/temuan tetap bisa dilaporkan ke PR/Telegram
           set +e
-          semgrep scan "${CONFIG_ARGS[@]}" "${EXCLUDE_ARGS[@]}" --json -o result.json 2> .gate-reports/semgrep.log
+          semgrep scan "${CONFIG_ARGS[@]}" "${INCLUDE_ARGS[@]}" "${EXCLUDE_ARGS[@]}" --json -o result.json 2> .gate-reports/semgrep.log
           SEMGREP_EXIT=$?
           set -e
+
+          # Hapus file sementara hasil ekstrak <script>
+          if [ -s .gate-reports/semgrep-inline-files.txt ]; then
+            while IFS= read -r f || [ -n "${f}" ]; do
+              case "${f}" in *.__inline__.js|*.__inline__.ts) rm -f -- "${f}" ;; esac
+            done < .gate-reports/semgrep-inline-files.txt
+          fi
 
           # Gagalkan job kalau ada temuan dengan severity di SEMGREP_FAIL_SEVERITIES atau terjadi error eksekusi
           SEMGREP_EXIT="${SEMGREP_EXIT}" node - <<'JS'
@@ -487,6 +713,10 @@ jobs:
 
           // Hanya temuan dengan severity di SEMGREP_FAIL_SEVERITIES yang memblokir
           const results = data.results || [];
+          // Temuan di file hasil ekstrak (x.html.__inline__.js / x.vue.__inline__.ts) dikembalikan ke file aslinya
+          for (const r of results) {
+            if (typeof r.path === "string") r.path = r.path.replace(/\.__inline__\.(js|ts)$/, "");
+          }
           const semgrepErrors = data.errors || [];
           const blocking = results.filter((r) =>
             failSeverities.has((r.extra?.severity || "").toUpperCase())
@@ -775,18 +1005,41 @@ jobs:
             }
           }
 
-          // Pemetaan ekstensi file ke bahasa yang didukung Joern
+          // Joern hanya dipakai untuk Node.js (Express), JS/TS browser, React (jsx/tsx), Vue (.vue
+          // dibaca langsung oleh frontend jssrc2cpg) + <script> di HTML. Bahasa lain dilewati.
           const langExts = {
-            javascript: new Set([".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"]),
-            python: new Set([".py"]),
-            java: new Set([".java"]),
-            go: new Set([".go"]),
-            php: new Set([".php"]),
-            c_cpp: new Set([".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"]),
-            kotlin: new Set([".kt", ".kts"]),
-            csharp: new Set([".cs"]),
-            ruby: new Set([".rb"]),
+            javascript: new Set([".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue"]),
           };
+          const htmlExts = new Set([".html", ".htm"]);
+          // Akhiran file hasil ekstrak <script> dari HTML; dibuang lagi saat membuat laporan
+          const INLINE_SUFFIX = ".__inline__.js";
+
+          // Ambil isi <script> inline dari HTML. Semua teks di luar script diganti baris kosong
+          // supaya nomor baris di file .js hasil ekstrak sama persis dengan file HTML aslinya.
+          function extractInlineScripts(html) {
+            const out = [];
+            const re = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+            let last = 0;
+            let found = false;
+            let m;
+            while ((m = re.exec(html)) !== null) {
+              const attrs = m[1];
+              const body = m[2];
+              const bodyStart = m.index + m[0].indexOf(">") + 1;
+              const typeMatch = /\btype\s*=\s*["']?([^"'\s>]+)/i.exec(attrs);
+              const type = typeMatch ? typeMatch[1].toLowerCase() : "";
+              const isJs = !type || type === "module" || /javascript|ecmascript/.test(type);
+              // Lewati <script src="..."> (file-nya di-scan terpisah) dan script non-JS (JSON, template)
+              if (!isJs || /\bsrc\s*=/i.test(attrs) || !body.trim()) continue;
+              out.push(html.slice(last, bodyStart).replace(/[^\n]/g, ""));
+              out.push(body);
+              last = bodyStart + body.length;
+              found = true;
+            }
+            if (!found) return null;
+            out.push(html.slice(last).replace(/[^\n]/g, ""));
+            return out.join("");
+          }
 
           // Ubah pola glob (mis. tests/**) jadi regex
           function globToRegex(glob) {
@@ -827,6 +1080,21 @@ jobs:
               } else if (entry.isFile()) {
                 if (isExcluded(relEntry)) continue;
                 const ext = path.extname(entry.name).toLowerCase();
+                if (htmlExts.has(ext)) {
+                  let js = null;
+                  try {
+                    js = extractInlineScripts(fs.readFileSync(fullPath, "utf8"));
+                  } catch (err) {
+                    console.error(`[WARN] Gagal membaca ${relEntry} untuk ekstrak <script>: ${err.message}`);
+                  }
+                  if (js) {
+                    const dst = path.join(stageRoot, "javascript", relEntry + INLINE_SUFFIX);
+                    fs.mkdirSync(path.dirname(dst), { recursive: true });
+                    fs.writeFileSync(dst, js, "utf8");
+                    stagedLangs.add("javascript");
+                  }
+                  continue;
+                }
                 for (const [lang, exts] of Object.entries(langExts)) {
                   if (exts.has(ext)) {
                     const dst = path.join(stageRoot, lang, relEntry);
@@ -871,66 +1139,123 @@ jobs:
               run.ossdataflow
             }
 
-            // Sumber data tidak tepercaya: properti request HTTP (Express / Flask / Django)
-            val sources = cpg.call
-              .code(".*\\b(req|request)\\.(query|body|params|headers|cookies|args|form|values|GET|POST)\\b.*")
+            // Sumber data tidak tepercaya di server: request HTTP Express (req.query, req.body, dst.)
+            val serverSources = cpg.call
+              .code(".*\\b(req|request)\\.(query|body|params|headers|cookies)\\b.*")
+              .l
+            // Sumber data tidak tepercaya di browser: URL, referrer, window.name, parameter router
+            // Vue ($route.query / useRoute().params) dan React Router (useParams / useSearchParams)
+            val domSources = cpg.call
+              .code(
+                ".*\\b(location\\.(hash|search|href|pathname)|document\\.(URL|documentURI|baseURI|referrer)|window\\.name|route\\.(query|params|hash|fullPath))\\b.*" +
+                  "|.*\\b(useParams|useSearchParams)\\s*\\(.*" +
+                  "|.*\\buseRoute\\s*\\(\\s*\\)\\.(query|params|hash|fullPath)\\b.*"
+              )
               .l
 
-            if (sources.isEmpty) return
+            if (serverSources.isEmpty && domSources.isEmpty) return
 
             case class TaintRule(
               id: String,
               score: String,
               title: String,
+              sources: List[io.shiftleft.codepropertygraph.generated.nodes.CfgNode],
               sinks: List[io.shiftleft.codepropertygraph.generated.nodes.Expression]
             )
 
-            // Daftar aturan taint. Skor ditetapkan manual per jenis celah (lihat juga GATE_REMEDIATION)
+            // Daftar aturan taint (Node.js / Express + DOM). Skor = CVSS v4.0 base score (FIRST), dihitung dari
+            // vector di atas tiap rule dengan asumsi "reasonable worst case": endpoint publik tanpa login
+            // (AV:N/AC:L/AT:N/PR:N). Cek ulang vector di https://www.first.org/cvss/calculator/4.0
+            // Severity mengikuti skala CVSS v4.0: 9.0-10 CRITICAL, 7.0-8.9 HIGH, 4.0-6.9 MEDIUM, 0.1-3.9 LOW
             val rules = List(
+              // CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:L/SC:N/SI:N/SA:N = 9.3
               TaintRule(
                 id = "custom.joern.taint.sql-injection",
-                score = "9.0",
+                score = "9.3",
                 title = "SQL Injection: untrusted user input flows into SQL query argument without parameterization.",
-                sinks = cpg.call.nameExact("query", "execute", "executemany", "executescript", "raw").argument(1).l
+                sources = serverSources,
+                // mysql/mysql2/pg/Sequelize/TypeORM: query(), mysql2: execute(), Knex: raw()
+                sinks = cpg.call.nameExact("query", "execute", "raw").argument(1).l
               ),
+              // CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N = 9.3 (perintah OS di server)
               TaintRule(
                 id = "custom.joern.taint.command-injection",
-                score = "9.5",
+                score = "9.3",
                 title = "OS Command Injection: untrusted user input flows into system command execution.",
-                sinks = cpg.call.nameExact("exec", "execSync", "spawn", "spawnSync", "execFile", "system", "popen").argument(1).l
+                sources = serverSources,
+                // Node child_process
+                sinks = cpg.call.nameExact("exec", "execSync", "spawn", "spawnSync", "execFile", "execFileSync").argument(1).l
               ),
+              // CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N = 9.3
               TaintRule(
                 id = "custom.joern.taint.code-injection",
-                score = "9.5",
+                score = "9.3",
                 title = "Code Injection: untrusted user input flows into dynamic code evaluation (eval/Function).",
+                sources = serverSources ++ domSources,
                 sinks = cpg.call.nameExact("eval", "Function", "Script", "runInNewContext", "runInThisContext").argument(1).l
               ),
+              // CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N = 9.3
               TaintRule(
                 id = "custom.joern.taint.path-traversal",
-                score = "7.5",
+                score = "9.3",
                 title = "Path Traversal: untrusted user input flows directly into filesystem path operation.",
+                sources = serverSources, 
                 sinks = cpg.call
                   .nameExact("readFile", "readFileSync", "writeFile", "writeFileSync", "unlink", "unlinkSync", "sendFile", "createReadStream", "createWriteStream")
                   .argument(1)
                   .l
               ),
+              // CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N = 9.3
+              TaintRule(
+                id = "custom.joern.taint.insecure-deserialization",
+                score = "9.3",
+                title = "Insecure Deserialization: untrusted user input flows into a deserializer that can execute code.",
+                sources = serverSources,
+                // node-serialize unserialize(), serialize-to-js deserialize(), funcster deepDeserialize(),
+                // cryo Cryo.parse() (parse dicek lewat kode karena nama parse terlalu umum, mis. JSON.parse)
+                sinks = (
+                  cpg.call.nameExact("unserialize", "deserialize", "deepDeserialize").argument(1).l ++
+                  cpg.call.code("(?i)cryo\\.parse\\s*\\(.*").argument(1).l
+                )
+              ),
+              // CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:H/SI:L/SA:N = 7.8
               TaintRule(
                 id = "custom.joern.taint.ssrf",
-                score = "7.5",
+                score = "7.8",
                 title = "SSRF: untrusted user input flows into HTTP client URL argument.",
+                sources = serverSources,
                 sinks = cpg.call
-                  .code(".*\\b(axios(\\.get|\\.post|\\.put|\\.delete|\\.request)?|fetch|urllib\\.request\\.urlopen|requests\\.(get|post|put|delete|request))\\s*\\(.*")
+                  .code(".*\\b(axios(\\.get|\\.post|\\.put|\\.delete|\\.request)?|fetch|https?\\.(get|request))\\s*\\(.*")
                   .argument(1)
                   .l
+              ),
+              // CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:A/VC:N/VI:N/VA:N/SC:L/SI:L/SA:N = 5.1
+              TaintRule(
+                id = "custom.joern.taint.dom-xss",
+                score = "5.1",
+                title = "DOM XSS: untrusted URL data flows into an HTML sink (innerHTML/outerHTML/document.write/insertAdjacentHTML).",
+                sources = domSources,
+                sinks = (
+                  cpg.call
+                    .nameExact("<operator>.assignment", "<operator>.assignmentPlus")
+                    .where(_.argument(1).code(".*\\.(innerHTML|outerHTML)"))
+                    .argument(2)
+                    .l ++
+                  cpg.call.code("document\\.(write|writeln)\\s*\\(.*").argument(1).l ++
+                  cpg.call.nameExact("insertAdjacentHTML").argument(2).l ++
+                  cpg.call.nameExact("createContextualFragment").argument(1).l
+                )
               )
             )
 
             // Untuk tiap aturan: cari alur dari sources ke sinks, cetak sebagai JOERN_TAINT|skor|rule|...
             rules.foreach { rule =>
-              if (rule.sinks.nonEmpty) {
-                rule.sinks.reachableByFlows(sources).l.foreach { path =>
+              if (rule.sinks.nonEmpty && rule.sources.nonEmpty) {
+                rule.sinks.reachableByFlows(rule.sources).l.foreach { path =>
                   val elems = path.elements
-                  if (elems.size >= 2) {
+                  // nonEmpty (bukan >= 2): input yang langsung masuk sink, mis. el.innerHTML = location.hash,
+                  // hanya punya 1 elemen di jalurnya tapi tetap temuan
+                  if (elems.nonEmpty) {
                     val sinkNode = elems.last
                     val file = sinkNode.location.filename
                     val line = sinkNode.location.lineNumber.getOrElse(0)
@@ -974,7 +1299,7 @@ jobs:
               JOERN_SCAN_FAIL="${RC}"
             fi
 
-            if [ -n "${TAINT_SCRIPT}" ] && { [ "${lang}" = "javascript" ] || [ "${lang}" = "python" ] || [ -f "${WORKSPACE_DIR}/.joern.sc" ]; }; then
+            if [ -n "${TAINT_SCRIPT}" ] && { [ "${lang}" = "javascript" ] || [ -f "${WORKSPACE_DIR}/.joern.sc" ]; }; then
               if [ -f "${WORKSPACE_DIR}/.joern.sc" ]; then
                 rm -rf /tmp/joern-workdir/workspace
               fi
@@ -1021,7 +1346,8 @@ jobs:
 
           // Ubah path staging (/tmp/joern-stage/<lang>/...) jadi path relatif repo
           function cleanRelPath(p) {
-            let s = p.trim().replace(/^\/tmp\/joern-stage\/[^/]+\//, "");
+            // file.html.__inline__.js (hasil ekstrak <script>) dikembalikan ke file.html
+            let s = p.trim().replace(/^\/tmp\/joern-stage\/[^/]+\//, "").replace(/\.__inline__\.js$/, "");
             if (s.startsWith(`${workspace}/`)) s = s.slice(workspace.length + 1);
             return s.replace(/^\.\//, "") || "unknown";
           }
@@ -1039,9 +1365,9 @@ jobs:
             return [...new Set(cleaned)].join(" -> ");
           }
 
-          // Konversi skor 0-10 ke label severity
+          // Konversi skor 0-10 ke label severity (skala kualitatif CVSS v4.0, sama dengan v3.1)
           function scoreToSev(score) {
-            if (score >= 8.0) return "CRITICAL";
+            if (score >= 9.0) return "CRITICAL";
             if (score >= 7.0) return "HIGH";
             if (score >= 4.0) return "MEDIUM";
             return "LOW";
@@ -1289,6 +1615,99 @@ jobs:
             fi
           fi
 
+          # Library JS yang dimuat dari CDN lewat <script src> di HTML tidak tercatat di lockfile,
+          # jadi Trivy tidak melihatnya. Baca nama@versi dari URL CDN, lalu tulis lockfile sementara
+          # di .gate-cdn-deps/<n>/ supaya ikut di-scan Trivy. Lokasi aslinya (file HTML:baris)
+          # disimpan di .gate-reports/cdn-sources.json untuk laporan.
+          node - <<'JS'
+          const fs = require("fs");
+          const path = require("path");
+
+          const skipDirs = new Set([".git", ".gate-reports", ".gate-cdn-deps", "node_modules", "dist", "build", "out", "coverage", "vendor"]);
+          // Nama library di cdnjs / Google CDN yang berbeda dari nama paket npm
+          const ALIAS = {
+            "twitter-bootstrap": "bootstrap", "angular.js": "angular", "angularjs": "angular",
+            "jqueryui": "jquery-ui", "vue.js": "vue",
+          };
+          const npmName = (n) => {
+            const k = n.toLowerCase();
+            return ALIAS[k] || k.replace(/\.js$/, "");
+          };
+          const VER = "(\\d+\\.\\d+\\.\\d+)";
+          // Hanya URL dengan versi persis (x.y.z). URL tanpa versi / @latest / @3 tidak bisa dicek.
+          const PATTERNS = [
+            [new RegExp(`cdn\\.jsdelivr\\.net/npm/((?:@[\\w.-]+/)?[\\w.-]+)@${VER}(?=[/?#]|$)`, "i"), (m) => [m[1].toLowerCase(), m[2]]],
+            [new RegExp(`unpkg\\.com/((?:@[\\w.-]+/)?[\\w.-]+)@${VER}(?=[/?#]|$)`, "i"), (m) => [m[1].toLowerCase(), m[2]]],
+            [new RegExp(`cdnjs\\.cloudflare\\.com/ajax/libs/([\\w.-]+)/${VER}/`, "i"), (m) => [npmName(m[1]), m[2]]],
+            [new RegExp(`ajax\\.googleapis\\.com/ajax/libs/([\\w.-]+)/${VER}/`, "i"), (m) => [npmName(m[1]), m[2]]],
+            [new RegExp(`code\\.jquery\\.com/ui/${VER}/`, "i"), (m) => ["jquery-ui", m[1]]],
+            [new RegExp(`code\\.jquery\\.com/jquery-${VER}(?:\\.slim)?(?:\\.min)?\\.js`, "i"), (m) => ["jquery", m[1]]],
+          ];
+
+          const found = new Map(); // nama -> Map(versi -> [lokasi])
+          function scanHtml(relPath) {
+            let html;
+            try {
+              html = fs.readFileSync(relPath, "utf8");
+            } catch (err) {
+              console.error(`[WARN] Gagal membaca ${relPath}: ${err.message}`);
+              return;
+            }
+            const re = /<script\b[^>]*?\bsrc\s*=\s*["']?([^"'\s>]+)/gi;
+            let m;
+            while ((m = re.exec(html)) !== null) {
+              const src = m[1];
+              for (const [pat, pick] of PATTERNS) {
+                const pm = pat.exec(src);
+                if (!pm) continue;
+                const [name, ver] = pick(pm);
+                const line = html.slice(0, m.index).split("\n").length;
+                if (!found.has(name)) found.set(name, new Map());
+                const vers = found.get(name);
+                if (!vers.has(ver)) vers.set(ver, []);
+                vers.get(ver).push(`${relPath}:${line}`);
+                break;
+              }
+            }
+          }
+          function walk(dir) {
+            for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+              const rel = dir === "." ? e.name : path.join(dir, e.name);
+              if (e.isDirectory()) {
+                if (!skipDirs.has(e.name)) walk(rel);
+              } else if (e.isFile() && /\.html?$/i.test(e.name)) {
+                scanHtml(rel);
+              }
+            }
+          }
+          walk(".");
+
+          // Satu lockfile tidak boleh berisi dua versi dari paket yang sama, jadi versi ke-n
+          // dari setiap paket ditaruh di .gate-cdn-deps/<n>/package-lock.json
+          const sources = {};
+          const slots = [];
+          for (const [name, vers] of found) {
+            [...vers.keys()].forEach((ver, i) => {
+              if (!slots[i]) slots[i] = {};
+              slots[i][name] = ver;
+              sources[`${name}@${ver}`] = vers.get(ver);
+            });
+          }
+          slots.forEach((deps, i) => {
+            const dir = path.join(".gate-cdn-deps", String(i));
+            fs.mkdirSync(dir, { recursive: true });
+            const packages = { "": { name: "html-cdn", version: "0.0.0", dependencies: deps } };
+            for (const [name, ver] of Object.entries(deps)) packages[`node_modules/${name}`] = { version: ver };
+            fs.writeFileSync(
+              path.join(dir, "package-lock.json"),
+              JSON.stringify({ name: "html-cdn", version: "0.0.0", lockfileVersion: 3, requires: true, packages }, null, 2),
+              "utf8"
+            );
+          });
+          fs.writeFileSync(".gate-reports/cdn-sources.json", JSON.stringify(sources, null, 2), "utf8");
+          console.log(`[INFO] Library CDN di HTML: ${Object.keys(sources).length} (${Object.keys(sources).join(", ") || "-"})`);
+          JS
+
       - name: Run Trivy Vulnerability and Secret Scan
         # Pin ke commit SHA (v0.36.0) - tag trivy-action pernah di-force-push saat insiden supply-chain
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
@@ -1361,7 +1780,7 @@ jobs:
             function detectEcosystem(resType, target) {
               const rt = (resType || "").toLowerCase();
               const tg = (target || "").toLowerCase();
-              if (["npm", "yarn", "pnpm"].includes(rt) || ["package-lock.json", "yarn.lock", "pnpm-lock.yaml"].some((x) => tg.endsWith(x))) {
+              if (["npm", "yarn", "pnpm", "bun"].includes(rt) || ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock"].some((x) => tg.endsWith(x))) {
                 return "npm";
               }
               if (["pip", "pipenv", "poetry", "uv"].includes(rt) || ["requirements.txt", "pipfile.lock", "poetry.lock", "uv.lock"].some((x) => tg.endsWith(x))) {
@@ -1378,6 +1797,18 @@ jobs:
               t = t.replace(/^(?:[\w@./-]+:\s*)+/, "") || t;
               return t.length > 90 ? `${t.slice(0, 87)}...` : t;
             }
+
+            // Lokasi asli library CDN (file HTML:baris), dari step persiapan
+            let cdnSources = {};
+            try {
+              if (fs.existsSync(".gate-reports/cdn-sources.json")) {
+                cdnSources = JSON.parse(fs.readFileSync(".gate-reports/cdn-sources.json", "utf8"));
+              }
+            } catch (exc) {
+              console.error(`[${ts}] [WARN] Failed to read cdn-sources.json: ${exc.message}`);
+            }
+            const CDN_PREFIX = ".gate-cdn-deps/";
+            const isCdnTarget = (t) => t.startsWith(CDN_PREFIX);
 
             const TRANSITIVE_RELS = new Set(["indirect"]);
             const directLines = [];
@@ -1398,7 +1829,13 @@ jobs:
                 if (p.ID && startLine) lockLines.set(p.ID, startLine);
               }
 
-              for (const vuln of result.Vulnerabilities || []) {
+              // Gate khusus Node.js + HTML: CVE dari ekosistem lain (pip, go, composer, dll.) dilewati.
+              // Secret tetap dicek di semua file.
+              const vulns = eco === "npm" ? result.Vulnerabilities || [] : [];
+              if (eco !== "npm" && (result.Vulnerabilities || []).length > 0) {
+                console.log(`[INFO] Skip ${result.Vulnerabilities.length} CVE di ${target} (${result.Type || "unknown"}): bukan Node.js`);
+              }
+              for (const vuln of vulns) {
                 totalFindings += 1;
                 const sev = vuln.Severity || "UNKNOWN";
                 const cve = vuln.VulnerabilityID || "UNKNOWN";
@@ -1771,7 +2208,12 @@ jobs:
               }
               return null;
             }
-            function locateDependency(target, eco, pkg, lockLine) {
+            function locateDependency(target, eco, pkg, lockLine, installed) {
+              // Library dari CDN: tunjuk tag <script src> di file HTML-nya
+              if (isCdnTarget(target)) {
+                const locs = cdnSources[`${pkg}@${installed}`] || [];
+                return locs.length > 0 ? locs.join(", ") : "HTML (CDN)";
+              }
               const dir = path.dirname(target);
               const re = manifestPattern(eco, pkg);
               if (re) {
@@ -1800,13 +2242,14 @@ jobs:
                 .join(", ");
               const fixText = formatSafestUpgrade(gKeyStr, key);
               const cveList = items.map((i) => `    • ${i.cve} [${i.sev}] ${i.title}`).join("\n");
-              const header = `- [${topSev}] ${pkg}@${installed} in ${target} — ${items.length} CVE(s) (${sevSummary})\n`;
+              const shownTarget = isCdnTarget(target) ? "HTML (CDN)" : target;
+              const header = `- [${topSev}] ${pkg}@${installed} in ${shownTarget} — ${items.length} CVE(s) (${sevSummary})\n`;
               const body = `  Upgrade to: ${fixText}\n${cveList}`;
               if (TRANSITIVE_RELS.has(rel)) {
                 transitiveLines.push(header + body);
                 transitiveCveCount += items.length;
               } else {
-                directLines.push(header + `  File: ${locateDependency(target, eco, pkg, lockLine)}\n` + body);
+                directLines.push(header + `  File: ${locateDependency(target, eco, pkg, lockLine, installed)}\n` + body);
               }
             }
 
@@ -1901,6 +2344,218 @@ jobs:
           PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ github.event.pull_request.number }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # Contoh kode aman per jenis celah, ditampilkan di komentar PR hanya untuk jenis yang ditemukan.
+          # Tiap bagian diawali "@@<CWE pertama di GATE_REMEDIATION>". Jangan tulis dua kurung kurawal setelah $.
+          GATE_BEST_PRACTICE: |
+            @@CWE-89
+            **SQL Injection (CWE-89)**: jangan menyusun SQL dari input user, pakai parameterized query.
+            ```js
+            // ❌ Rentan
+            db.query(`SELECT * FROM users WHERE email = '${req.body.email}'`);
+
+            // ✅ Aman
+            db.query("SELECT * FROM users WHERE email = ?", [req.body.email]);     // mysql / mysql2
+            pool.query("SELECT * FROM users WHERE email = $1", [req.body.email]);  // pg
+            User.findOne({ where: { email: req.body.email } });                     // Sequelize
+            ```
+
+            @@CWE-78
+            **OS Command Injection (CWE-78)**: jangan lewatkan input user ke shell. Pakai `execFile`/`spawn` dengan array argumen (tanpa `shell: true`) dan whitelist.
+            ```js
+            // ❌ Rentan
+            exec(`convert ${req.query.file} out.png`);
+
+            // ✅ Aman
+            const name = String(req.query.file);
+            if (!/^[\w-]+\.png$/.test(name)) return res.status(400).json({ error: "Invalid file" });
+            execFile("convert", [path.join(UPLOAD_DIR, name), "out.png"]);
+            ```
+
+            @@CWE-94
+            **Code Injection (CWE-94)**: jangan jalankan input user sebagai kode. Data dibaca dengan `JSON.parse`, aksi dipilih dari daftar tetap.
+            ```js
+            // ❌ Rentan
+            const result = eval(req.body.expr);
+
+            // ✅ Aman
+            const data = JSON.parse(req.body.json);
+            const ACTIONS = new Map([["sum", (a, b) => a + b], ["max", Math.max]]);
+            const fn = ACTIONS.get(req.body.op);
+            if (!fn) return res.status(400).json({ error: "Unknown operation" });
+            ```
+
+            @@CWE-22
+            **Path Traversal (CWE-22)**: jangan pakai input user langsung sebagai path. `path.join` saja tidak melindungi (`path.join("docs", "../../.env")` tetap keluar folder).
+            ```js
+            // ❌ Rentan
+            res.sendFile(__dirname + "/uploads/" + req.query.file);
+
+            // ✅ Paling aman: pakai ID, nama file diambil dari database
+            const file = await db.query("SELECT stored_name FROM files WHERE id = ? AND owner_id = ?", [req.params.id, req.user.id]);
+            res.sendFile(file.stored_name, { root: UPLOAD_DIR });   // opsi root: Express menolak path di luar folder
+
+            // ✅ Untuk fs.*: resolve, lalu pastikan masih di dalam folder yang diizinkan
+            const BASE = path.resolve(__dirname, "docs");
+            const target = path.resolve(BASE, req.params.name);
+            if (!target.startsWith(BASE + path.sep)) return res.status(400).json({ error: "Invalid path" });
+            const content = await fs.promises.readFile(target, "utf8");
+
+            // ✅ Upload: buat nama file sendiri
+            const storedName = crypto.randomUUID() + path.extname(file.originalname).toLowerCase();
+            ```
+
+            @@CWE-918
+            **SSRF (CWE-918)**: server jangan mengambil URL bebas dari user. Batasi skema dan host dengan whitelist.
+            ```js
+            // ❌ Rentan
+            const resp = await axios.get(req.body.url);
+
+            // ✅ Aman
+            const ALLOWED_HOSTS = new Set(["api.partner.com"]);
+            let url;
+            try {
+              url = new URL(String(req.body.url));
+            } catch (err) {
+              return res.status(400).json({ error: "Invalid URL" });
+            }
+            if (url.protocol !== "https:" || !ALLOWED_HOSTS.has(url.hostname)) {
+              return res.status(400).json({ error: "URL not allowed" });
+            }
+            const resp = await axios.get(url.toString(), { maxRedirects: 0, timeout: 5000 });
+            ```
+
+            @@CWE-79
+            **XSS (CWE-79)**: tampilkan input user sebagai teks, bukan HTML.
+            ```js
+            // ❌ Rentan
+            el.innerHTML = location.hash.slice(1);
+            res.send("<h1>Hasil: " + req.query.q + "</h1>");
+
+            // ✅ Aman
+            el.textContent = location.hash.slice(1);
+            el.innerHTML = DOMPurify.sanitize(html);   // kalau memang harus HTML
+            res.json({ hasil: req.query.q });          // atau res.render dengan template yang escape (EJS <%= %>, bukan <%- %>)
+            ```
+            React: `{userInput}` otomatis di-escape, hindari `dangerouslySetInnerHTML`. Vue: `{{ userInput }}` otomatis di-escape, hindari `v-html`.
+
+            @@CWE-502
+            **Insecure Deserialization (CWE-502)**: jangan pakai deserializer yang bisa menjalankan kode (`node-serialize`, `serialize-to-js`, `funcster`, `cryo`).
+            ```js
+            // ❌ Rentan
+            const obj = serialize.unserialize(req.body.data);
+
+            // ✅ Aman: JSON.parse, lalu validasi bentuk datanya (mis. zod / joi)
+            const obj = JSON.parse(req.body.data);
+            ```
+
+            @@CWE-611
+            **XXE (CWE-611)**: matikan external entity di parser XML.
+            ```js
+            // ✅ libxmljs
+            const doc = libxmljs.parseXml(xml, { noent: false, nonet: true });
+            ```
+
+            @@CWE-943
+            **NoSQL Injection (CWE-943)**: pastikan input bertipe string, bukan objek (`{"$ne": null}`).
+            ```js
+            // ❌ Rentan
+            User.findOne({ email: req.body.email, password: req.body.password });
+
+            // ✅ Aman
+            const email = String(req.body.email);
+            mongoose.set("sanitizeFilter", true);   // Mongoose 6+: buang operator $ dari filter
+            ```
+
+            @@CWE-1321
+            **Prototype Pollution (CWE-1321)**: tolak key berbahaya saat menggabungkan objek dari user.
+            ```js
+            // ✅ Aman
+            const BLOCKED = new Set(["__proto__", "constructor", "prototype"]);
+            for (const key of Object.keys(src)) {
+              if (BLOCKED.has(key)) continue;
+              target[key] = src[key];
+            }
+            const store = new Map();   // atau Object.create(null) untuk kamus data dari user
+            ```
+
+            @@CWE-601
+            **Open Redirect (CWE-601)**: redirect hanya ke path relatif milik sendiri.
+            ```js
+            // ❌ Rentan
+            res.redirect(req.query.next);
+
+            // ✅ Aman
+            const next = String(req.query.next || "/");
+            const safe = next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/\\");
+            res.redirect(safe ? next : "/");
+            ```
+
+            @@CWE-352
+            **CSRF (CWE-352)**: set `sameSite` di cookie session, dan pakai CSRF token untuk request yang mengubah data (paket `csrf-csrf` atau `csrf-sync`).
+            ```js
+            app.use(session({
+              secret: process.env.SESSION_SECRET,
+              cookie: { httpOnly: true, secure: true, sameSite: "lax" },
+            }));
+            ```
+
+            @@CWE-200
+            **Information Exposure (CWE-200)**: detail error hanya di log server. Client cukup menerima pesan umum dan error id.
+            ```js
+            // ❌ Rentan
+            } catch (err) { res.status(500).json(err); }
+
+            // ✅ Aman
+            } catch (err) {
+              const errorId = crypto.randomUUID();
+              logger.error({ errorId, err, path: req.path, userId: req.user?.id });
+              res.status(500).json({ error: "Internal server error", errorId });
+            }
+            app.disable("x-powered-by");
+            ```
+
+            @@CWE-770
+            **Resource tanpa batas (CWE-770)**: beri batas ukuran upload dan angka dari request.
+            ```js
+            // ✅ Aman
+            const upload = multer({ dest: "uploads/", limits: { fileSize: 5 * 1024 * 1024, files: 1 } });
+            const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 20, 1), 100);
+            const rows = await User.find().limit(limit);
+            app.use(express.json({ limit: "100kb" }));
+            ```
+
+            @@CWE-1333
+            **ReDoS (CWE-1333)**: jangan membangun regex dari input user tanpa escape, dan batasi panjangnya.
+            ```js
+            // ✅ Aman
+            const q = String(req.query.q).slice(0, 100).replace(/[.*+?^$()|[\]\\{}]/g, "\\$&");
+            const re = new RegExp(q, "i");
+            ```
+
+            @@CWE-295
+            **Verifikasi TLS (CWE-295)**: jangan matikan `rejectUnauthorized`. Untuk sertifikat internal, daftarkan CA-nya.
+            ```js
+            // ✅ Aman
+            https.request({ host, ca: fs.readFileSync(process.env.INTERNAL_CA_PATH) });
+            ```
+
+            @@CWE-327
+            **Hash lemah (CWE-327)**: MD5/SHA1 jangan dipakai untuk keamanan.
+            ```js
+            // ✅ Aman
+            const passwordHash = await bcrypt.hash(password, 12);              // password: bcrypt / argon2
+            const digest = crypto.createHash("sha256").update(data).digest("hex");
+            ```
+
+            @@CWE-798
+            **Secret di kode (CWE-798)**: simpan di environment variable. Secret yang sudah ter-commit **wajib di-rotate**, karena tetap tersimpan di git history walaupun kodenya dihapus.
+            ```js
+            // ❌ Rentan
+            const apiKey = "sk_live_xxxxxxxx";
+
+            // ✅ Aman
+            const apiKey = process.env.PAYMENT_API_KEY;
+            ```
         run: |
           set -euo pipefail
           node - <<'JS'
@@ -2067,6 +2722,36 @@ jobs:
             if (dSemgrep) mdParts.push("", "### 🐛 Code Scan Details (Semgrep)", "```text", dSemgrep, "```");
             if (dJoern) mdParts.push("", "### 🧠 Code Scan Details (Joern)", "```text", dJoern, "```");
             if (dTrivy) mdParts.push("", "### 📦 Dependency Scan Details (Trivy)", "```text", dTrivy, "```");
+
+            // Best practice hanya untuk jenis celah yang muncul. Jenisnya dikenali dari baris "Solusi: <fix>"
+            // di laporan Semgrep/Joern (teks fix sama persis dengan GATE_REMEDIATION), plus secret dari TruffleHog/Trivy.
+            let remediationList = [];
+            try {
+              remediationList = JSON.parse(process.env.GATE_REMEDIATION || "[]");
+            } catch (exc) {
+              console.error(`[${ts}] [WARN] Invalid GATE_REMEDIATION JSON: ${exc.message}`);
+            }
+            const bpSections = new Map();
+            for (const part of (process.env.GATE_BEST_PRACTICE || "").split(/^@@/m)) {
+              const m = part.match(/^(CWE-\d+)[ \t]*\r?\n([\s\S]*)$/);
+              if (m) bpSections.set(m[1], m[2].trim());
+            }
+            const codeReport = `${dSemgrep}\n${dJoern}`;
+            const bpKeys = [];
+            for (const r of remediationList) {
+              const key = (r.cwe || [])[0];
+              if (key && r.fix && bpSections.has(key) && !bpKeys.includes(key) && codeReport.includes(`Solusi: ${r.fix}`)) {
+                bpKeys.push(key);
+              }
+            }
+            if (entryLines(dSecret).length > 0 && bpSections.has("CWE-798") && !bpKeys.includes("CWE-798")) {
+              bpKeys.push("CWE-798");
+            }
+            if (bpKeys.length > 0) {
+              mdParts.push("", "<details>", "<summary>📘 Best practice untuk temuan di atas</summary>", "");
+              for (const key of bpKeys) mdParts.push(bpSections.get(key), "");
+              mdParts.push("</details>");
+            }
             // Panduan bypass, hanya ditampilkan saat gate gagal (dilipat supaya komentar tetap ringkas)
             if (!allOk || joernOverride) {
               mdParts.push(
